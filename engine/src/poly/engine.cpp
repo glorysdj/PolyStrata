@@ -2698,7 +2698,12 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (name == "flint") return std::make_unique<Flint>();
         if (name == "kolibri1") return std::make_unique<Kolibri1>();
         if (inkling) return std::make_unique<Inkling2>();
+#if defined(STRATA_GPU_SYCL)
+        // Qwen4's kernels (qwen4.cu, dflash2_poly.cu) are not on SYCL yet: said here, not at its first kernel
+        if (qwen4) throw std::runtime_error(o.model + " is a Qwen4 ('qwen4exp') model, which the SYCL build does not run yet");
+#else
         if (qwen4) return std::make_unique<Qwen4>();
+#endif
 #if !defined(STRATA_GPU_METAL)
         if (name == "laguna") return std::make_unique<Laguna>();
 #endif
