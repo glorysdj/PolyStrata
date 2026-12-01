@@ -48450,6 +48450,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_ATTN_DEC",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/basic.cpp",
+     "line": 1107,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:411",
+    "docs/INTEL.md:434"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 takes the earlier decode attention kernel for 2,048 keys or more (its bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_ATTN_FUSED",
    "backends": [
     "sycl"
