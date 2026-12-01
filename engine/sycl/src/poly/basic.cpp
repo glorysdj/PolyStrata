@@ -966,6 +966,149 @@ void attend_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, long 
     attend_join<DIM>(out, n_head, rows, sinks, ml_out, splits, part, stream);
 }
 
+
+// ---- the default for a decode step of ATT_DEC_FROM keys or more (STRATA_SYCL_ATTN_DEC=0: attend_kernel()): its
+// attention with each key read once for its whole group.  A work-group takes one KV group and one run of keys, ATT_DEC_T keys a tile in local
+// memory; its sub-groups are the group's query heads, each with every row of the call (R at most 4: a window of
+// guesses).  The runs are merged by attend_join() as attend_kernel()'s are.
+constexpr int ATT_DEC_T = 32;
+constexpr int ATT_DEC_RUN = 512;     // keys a run at least (128: the join took 1.5 ms of a 32K token, 512: 0.4)
+constexpr int ATT_DEC_MAX_RUNS = 256;
+constexpr long long ATT_DEC_FROM = 2048;   // fewer keys: attend_kernel() (512 of them: 34.6 tok/s against 33.6)
+
+// four sums across the sub-group of 32 at once: halves exchanged (16, then 8 apart), then a lane's one sum finished,
+// then the four broadcast: 10 shuffles for the 20 of four warp_sum()s
+inline void warp_sum4(const sycl::sub_group& sg, float* v) {
+    const int lane = int(sg.get_local_linear_id());
+    const bool h16 = lane & 16, h8 = lane & 8;
+    float k0 = h16 ? v[2] : v[0], k1 = h16 ? v[3] : v[1];
+    const float s0 = h16 ? v[0] : v[2], s1 = h16 ? v[1] : v[3];
+    k0 += sycl::permute_group_by_xor(sg, s0, 16);
+    k1 += sycl::permute_group_by_xor(sg, s1, 16);
+    float k = h8 ? k1 : k0;
+    k += sycl::permute_group_by_xor(sg, h8 ? k0 : k1, 8);
+    k += sycl::permute_group_by_xor(sg, k, 4);
+    k += sycl::permute_group_by_xor(sg, k, 2);
+    k += sycl::permute_group_by_xor(sg, k, 1);
+    v[0] = sycl::select_from_group(sg, k, 0);
+    v[1] = sycl::select_from_group(sg, k, 8);
+    v[2] = sycl::select_from_group(sg, k, 16);
+    v[3] = sycl::select_from_group(sg, k, 24);
+}
+
+template <int PER, int R>
+void attend_dec_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, long long pos, int rows, int n_head,
+                       int kv_heads, float scale, bool whole, const long long* at, int splits, float* part, void* stream) {
+    constexpr int DIM = PER * WARP, T = ATT_DEC_T, U = 4, C8 = DIM / 8;
+    const size_t row_n = size_t(kv_heads) * DIM;
+    const int per = n_head / kv_heads;
+    strata::sycl_dev::q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::uint4, 1> ks(sycl::range<1>(T * C8), h), vs(sycl::range<1>(T * C8), h);
+        h.parallel_for(grid(kv_heads, splits, 1, per * WARP), [=](sycl::nd_item<3> it) STRATA_SG32 {
+            const Cu c{it};
+            const int g = c.bx(), run = c.by();
+            const int sg = c.tx() / WARP, lane = c.tx() % WARP, nt = c.dx();
+            const int hd = g * per + sg;
+            const long long base = at ? *at : pos;
+            const long long hi = base + rows - 1;
+            const long long span = ((hi + splits) / splits + T - 1) / T * T;   // ceil((hi + 1) / splits), whole tiles
+            const long long r0 = (long long) run * span, r1 = sycl::min(hi, r0 + span - 1);
+            const float ninf = -std::numeric_limits<float>::infinity();
+            float qv[R][PER], acc[R][PER], m[R], l[R];
+            long long top[R];
+#pragma unroll
+            for (int t = 0; t < R; ++t) {
+                const float* qr = q + (size_t(sycl::min(t, rows - 1)) * n_head + hd) * DIM;
+#pragma unroll
+                for (int k = 0; k < PER; ++k) {
+                    qv[t][k] = qr[lane * PER + k];
+                    acc[t][k] = 0.0f;
+                }
+                m[t] = ninf;
+                l[t] = 0.0f;
+                top[t] = t < rows ? sycl::min(r1, whole ? hi : base + t) : -1;
+            }
+            // a lane takes values lane * 8 .. lane * 8 + 7 of a head: one 16-byte read of local memory a key
+            auto unpack = [](const sycl::uint4& w, float* f) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    f[2 * j] = half_to_float(uint16_t(w[j] & 0xFFFF));
+                    f[2 * j + 1] = half_to_float(uint16_t(w[j] >> 16));
+                }
+            };
+            for (long long tb = r0; tb <= r1; tb += T) {
+                sync_block(it);
+                for (int e = c.tx(); e < T * C8; e += nt) {
+                    const long long kk = tb + e / C8;
+                    const size_t at8 = (size_t(sycl::min(kk, r1)) * row_n + size_t(g) * DIM) / 8 + e % C8;
+                    ks[e] = reinterpret_cast<const sycl::uint4*>(kc)[at8];
+                    vs[e] = reinterpret_cast<const sycl::uint4*>(vc)[at8];
+                }
+                sync_block(it);
+                for (int k0 = 0; k0 < T; k0 += U) {
+                    float kv[U][PER], vv[U][PER];
+#pragma unroll
+                    for (int u = 0; u < U; ++u) {
+                        unpack(ks[(k0 + u) * C8 + lane], kv[u]);
+                        unpack(vs[(k0 + u) * C8 + lane], vv[u]);
+                    }
+#pragma unroll
+                    for (int t = 0; t < R; ++t) {
+                        if (tb + k0 > top[t]) continue;
+                        float sd[U];
+#pragma unroll
+                        for (int u = 0; u < U; ++u) {
+                            sd[u] = 0.0f;
+#pragma unroll
+                            for (int k = 0; k < PER; ++k) sd[u] = sycl::fma(qv[t][k], kv[u][k], sd[u]);
+                        }
+                        float mn = m[t];
+                        warp_sum4(it.get_sub_group(), sd);
+#pragma unroll
+                        for (int u = 0; u < U; ++u) {
+                            sd[u] = tb + k0 + u <= top[t] ? sd[u] * scale : ninf;
+                            mn = sycl::fmax(mn, sd[u]);
+                        }
+                        const float f = sycl::exp(m[t] - mn);
+                        l[t] *= f;
+#pragma unroll
+                        for (int u = 0; u < U; ++u) {
+                            sd[u] = tb + k0 + u <= top[t] ? sycl::exp(sd[u] - mn) : 0.0f;
+                            l[t] += sd[u];
+                        }
+#pragma unroll
+                        for (int k = 0; k < PER; ++k) {
+                            float a = acc[t][k] * f;
+#pragma unroll
+                            for (int u = 0; u < U; ++u)
+                                a = sycl::fma(sd[u], vv[u][k], a);
+                            acc[t][k] = a;
+                        }
+                        m[t] = mn;
+                    }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < R; ++t) {
+                if (t >= rows) break;
+                const size_t th = size_t(t) * n_head + hd;
+                float* dst = part + (th * splits + run) * (DIM + 2);
+#pragma unroll
+                for (int k = 0; k < PER; ++k) dst[2 + lane * PER + k] = acc[t][k];
+                if (lane == 0) {
+                    dst[0] = m[t];
+                    dst[1] = l[t];
+                }
+            }
+        });
+    });
+}
+
+bool attend_dec_on() {   // read at each call: attend_test compares both paths in one process
+    const char* v = std::getenv("STRATA_SYCL_ATTN_DEC");
+    return !(v && v[0] == '0');
+}
+
 }  // namespace
 
 void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows, float* score,
@@ -983,6 +1126,21 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     splits = std::min<long long>(splits, (long long) (cap / (size_t(rows) * n_head * (dim + 2))));
     const int sp = (int) std::max<long long>(1, splits);
     const long long p = (long long) pos;
+    if (attend_dec_on() && keys >= ATT_DEC_FROM && dim == 256 && !kq8.codes && !vq8.codes && window <= 0 && ring <= 0 && rows <= 4 &&
+        n_head / kv_heads >= 8 && n_head / kv_heads <= 32) {
+        long long ds = std::min<long long>(ATT_DEC_MAX_RUNS, std::max<long long>(1, keys / ATT_DEC_RUN));
+        ds = std::min<long long>(ds, (long long) (cap / (size_t(rows) * n_head * (dim + 2))));
+        if (ds >= 1) {
+            const int dsp = (int) ds;
+            switch (rows) {
+            case 1: attend_dec_kernel<8, 1>(q, kcache, vcache, p, rows, n_head, kv_heads, scale, whole, at, dsp, score, stream); break;
+            case 2: attend_dec_kernel<8, 2>(q, kcache, vcache, p, rows, n_head, kv_heads, scale, whole, at, dsp, score, stream); break;
+            default: attend_dec_kernel<8, 4>(q, kcache, vcache, p, rows, n_head, kv_heads, scale, whole, at, dsp, score, stream); break;
+            }
+            attend_join<256>(out, n_head, rows, sinks, ml_out, dsp, score, stream);
+            return;
+        }
+    }
     // an fp16 cache whose runs are long (more than ATT_RUN_KEYS keys: past 16K of them at ATT_MAX_RUNS runs) reads a
     // step's K and V rows together (attend_keys<..., true>): 21.0 -> 14.9 ms of a token's 10 layers at 32K on an Arc
     // B390, the same bits.  Shorter runs keep the other loop, 3.1 ms against 3.3 at 4K.  With a recording, keys is

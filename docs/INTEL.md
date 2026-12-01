@@ -378,39 +378,45 @@ MTP (the model's own draft block) is on by default, as on the other GPUs.
 **Speed.** Arc B390 (Core Ultra X7 358H, 64 GB), Linux, 2026-12-01: `tools/bench/bench_vs_llama.py` with 3
 rounds and the prompts in `docs/bench-results/2026-10-06-llamacpp-0.6.0`, 256 tokens out at temperature 0 and 0.7, as in
 [COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md#comparing-with-llamacpp). llama.cpp is release b12887 (Ubuntu SYCL
-FP16 build) with that page's arguments, run the same day on the same machine. Medians of all answers, in tokens per
-second (prompt / answer):
+FP16 build) with that page's arguments, run the same day on the same machine (strata-poly's columns are from a second
+run that day, after the decode attention kernel for long contexts). Medians of all answers, in tokens per second
+(prompt / answer):
 
 | File | Prompt | strata-poly | strata-poly, no MTP | llama.cpp, MTP | llama.cpp |
 | --- | --- | --- | --- | --- | --- |
-| UD-Q2_K_XL | 4K | 1,669 / 41.2 | 1,675 / 38.0 | 351 / 16.4 | 363 / 21.7 |
-| UD-Q2_K_XL | 32K | 950 / 25.2 | 951 / 25.0 | 321 / 16.0 | 335 / 19.4 |
-| UD-Q3_K_M | 4K | 1,629 / 37.0 | 1,642 / 31.6 | 402 / 17.2 | 422 / 18.8 |
-| UD-Q3_K_M | 32K | 935 / 24.4 | 936 / 22.2 | 364 / 17.9 | 383 / 17.0 |
-| UD-Q4_K_M | 4K | 1,556 / 38.0 | 1,574 / 30.6 | 379 / 27.1 | 407 / 24.6 |
-| UD-Q4_K_M | 32K | 907 / 23.5 | 915 / 21.6 | 342 / 23.6 | 370 / 21.7 |
+| UD-Q2_K_XL | 4K | 1,666 / 45.5 | 1,676 / 41.1 | 351 / 16.4 | 363 / 21.7 |
+| UD-Q2_K_XL | 32K | 946 / 35.9 | 948 / 33.1 | 321 / 16.0 | 335 / 19.4 |
+| UD-Q3_K_M | 4K | 1,628 / 40.5 | 1,634 / 33.8 | 402 / 17.2 | 422 / 18.8 |
+| UD-Q3_K_M | 32K | 931 / 35.0 | 934 / 28.4 | 364 / 17.9 | 383 / 17.0 |
+| UD-Q4_K_M | 4K | 1,547 / 40.5 | 1,568 / 32.5 | 379 / 27.1 | 407 / 24.6 |
+| UD-Q4_K_M | 32K | 905 / 32.7 | 912 / 27.6 | 342 / 23.6 | 370 / 21.7 |
 
-The first answer token of a 32K prompt comes after about 34 s, against 84 to 96 s for llama.cpp. At 32K with
-UD-Q4_K_M, the answer speed is the same as llama.cpp's (21.6 against 21.7 without MTP, 23.5 against 23.6 with it).
+The first answer token of a 32K prompt comes after about 34 s, against 84 to 96 s for llama.cpp. At 32K, answers come
+1.3 to 1.7 times as fast as llama.cpp's without MTP and 1.4 to 2.2 times with it; UD-Q4_K_M is the closest (27.6 against
+21.7 tok/s without MTP).
 
 **Accuracy.** The engine's logits (`poly_logits_dump`) against llama.cpp's on the CPU for the same tokens: a
-4,096- and a 32,768-token prompt, then 64 tokens of the same text fed in, 65 rows each. The loss is the mean negative
-log-likelihood of those 64 tokens; lower is better.
+4,096- and a 32,768-token prompt, then 512 tokens of the same text fed in, 512 predictions each. The loss is the mean
+negative log-likelihood of those 512 tokens; lower is better.
 
-| File | Prompt | Same top token as llama.cpp | Mean KL from llama.cpp | Loss on the 64 tokens, llama.cpp / this |
+| File | Prompt | Same top token as llama.cpp | Mean KL from llama.cpp | Loss on the 512 tokens, llama.cpp / this |
 | --- | --- | --- | --- | --- |
-| UD-Q2_K_XL | 4,096 | 63 of 65 | 0.0051 | 1.110 / 1.110 |
-| UD-Q2_K_XL | 32,768 | 61 of 65 | 0.0157 | 2.114 / 2.082 |
-| UD-Q3_K_M | 4,096 | 64 of 65 | 0.0018 | 1.097 / 1.102 |
-| UD-Q3_K_M | 32,768 | 63 of 65 | 0.0036 | 2.112 / 2.106 |
-| UD-Q4_K_M | 4,096 | 65 of 65 | 0.0020 | 1.099 / 1.102 |
-| UD-Q4_K_M | 32,768 | 64 of 65 | 0.0031 | 2.086 / 2.101 |
+| UD-Q2_K_XL | 4,096 | 490 of 512 | 0.0064 | 1.845 / 1.846 |
+| UD-Q2_K_XL | 32,768 | 496 of 512 | 0.0079 | 1.572 / 1.569 |
+| UD-Q3_K_M | 4,096 | 501 of 512 | 0.0026 | 1.817 / 1.817 |
+| UD-Q3_K_M | 32,768 | 496 of 512 | 0.0047 | 1.555 / 1.552 |
+| UD-Q4_K_M | 4,096 | 495 of 512 | 0.0032 | 1.815 / 1.823 |
+| UD-Q4_K_M | 32,768 | 493 of 512 | 0.0041 | 1.528 / 1.528 |
+
+From 2,048 keys, a decode step's attention sums in a different order than below it. With `STRATA_SYCL_ATTN_DEC=0`
+(the earlier kernel) the same test gave the same top token in 2,975 of 3,072 predictions against 2,971, and a mean KL
+lower in 1 of the 6 rows.
 
 **Stopping.** On SIGTERM, SIGINT or SIGHUP the engine stops putting work on the GPU, waits for what is queued, then 1 s
 more, then exits with status 128 plus the signal. Without that wait, a signal during an answer or within a second of
 one ended the process while a copy still read its memory. The xe driver then reported a page fault, sometimes reset
-the GPU, and the next engine started failed with DEVICE_LOST. In the speed test above, which stops each engine with SIGTERM, 18 starts of `strata-poly` and
-18 of llama.cpp left no GPU fault in the kernel log.
+the GPU, and the next engine started failed with DEVICE_LOST. In the two runs of the speed test above, which stop each engine with SIGTERM, 48 starts of
+`strata-poly` and 18 of llama.cpp left no GPU fault in the kernel log.
 
 **Switches.** All default to the faster path; `=0` takes the earlier one, for checking.
 
@@ -425,6 +431,7 @@ the GPU, and the next engine started failed with DEVICE_LOST. In the speed test 
 | `STRATA_SYCL_CARD_ROUTE` | The experts of a token are routed on the CPU instead of the GPU |
 | `STRATA_SYCL_ATTN_MKL` | A prompt's attention takes the decode kernel instead of oneMKL's products |
 | `STRATA_SYCL_ATTN_FUSED` | A prompt's attention keeps its scores in memory instead of the fused kernels |
+| `STRATA_SYCL_ATTN_DEC` | A decode step of 2,048 keys or more takes the kernel below 2,048 instead of the one that reads each key once a group |
 | `STRATA_SYCL_GDN_CHUNK` | A prompt's delta-net layers run token by token instead of in chunks |
 | `STRATA_SYCL_GRAPHS` | No recorded launches (SYCL graphs) |
 | `STRATA_SYCL_EXIT_DRAIN` | A signal ends the process at once (see Stopping) |
