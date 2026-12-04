@@ -437,6 +437,7 @@ the GPU, and the next engine started failed with DEVICE_LOST. In the two runs of
 | `STRATA_SYCL_GRAPHS` | No recorded launches (SYCL graphs) |
 | `STRATA_SYCL_EXIT_DRAIN` | A signal ends the process at once (see Stopping) |
 | `STRATA_INK_FLASH` | Inkling 2's prompt attention keeps its scores in memory instead of the fused kernel |
+| `STRATA_IDS_GROUP` | A verify window's experts are read again for every row that picks them, instead of once an expert |
 
 `STRATA_SYCL_EXIT_SETTLE_MS` (1000) sets the extra wait after a signal, and `STRATA_SYCL_EXIT_WAIT_S` (10) the time
 after which the process ends anyway. `STRATA_UMA` and `STRATA_UMA_HEADROOM_GIB` work as in the [switch

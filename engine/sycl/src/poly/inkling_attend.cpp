@@ -393,60 +393,68 @@ int value_warps(int n_head, int n_kv, int dim) {
 // ink_value_kernel (value_block()): the values' sums under the weights for a token's heads on one key head (group
 // x), a block of keys (group y), into parts.  A sub-group has kValueKeys values one at a time, read as the score
 // kernel reads a key; a lane holds one of the sub-group's weights.  The sub-groups' sums are added in their order.
-void value_launch(const InkAttn& a, const InkAttnRows* rows, int m, int t0, int nk_max, float* parts, int n_parts,
-                  void* stream) {
+// A hardware sub-group does vv of those sub-groups one after the other, each with its own sums in its own place, so
+// the sums and their order are the same and a work-group has vv times fewer threads.
+template <int vv>
+void value_launch_v(const InkAttn& a, const InkAttnRows* rows, int m, int t0, int nk_max, float* parts, int n_parts,
+                    void* stream) {
     const int warps = value_warps(a.n_head, a.n_kv, a.dim), group = a.n_head / a.n_kv;
     InkAttnRows c{};
     const bool by_row = rows != nullptr;
     if (by_row) c = *rows;
-    with_local(stream, grid(m * a.n_kv, n_parts, 1, warps * 32), (size_t) warps * group * a.dim,
+    with_local(stream, grid(m * a.n_kv, n_parts, 1, warps / vv * 32), (size_t) warps * group * a.dim,
                [=](sycl::nd_item<3> it, float* sums) {
         const Cu cu{it};
         const int per = a.n_head / a.n_kv, lh = a.dim / 32;
         const int tt = cu.bx() / a.n_kv, g = cu.bx() % a.n_kv, t = t0 + tt;
         const uint16_t* vals = by_row ? pick(c.vals, t) : a.vals;
-        const int tid = cu.tx(), lane = tid & 31, warp = tid >> 5, nw = cu.dx() / 32;
+        const int tid = cu.tx(), lane = tid & 31, nw = warps;
         const long long p = pos_of(a, t);
         const long long lo = lo_of(a, p);
         const int nk = (int) (p - lo + 1);
-        const int j0 = (cu.by() * nw + warp) * kValueKeys, j1 = j0 + kValueKeys < nk ? j0 + kValueKeys : nk;
         const size_t head0 = size_t(tt) * a.n_head + size_t(g) * per;
-        const float* s = a.score + head0 * nk_max;
-        const int mine = j0 + lane % kValueKeys;   // the key of this lane's weight, for head lane / kValueKeys
-        const float weight = lane < per * kValueKeys && mine < nk ? s[size_t(lane / kValueKeys) * nk_max + mine] : 0.0f;
-        float acc[kMaxPer][kLaneHalves];
 #pragma unroll
-        for (int hp = 0; hp < kMaxPer; ++hp)
+        for (int vw = 0; vw < vv; ++vw) {
+            const int warp = (tid >> 5) * vv + vw;
+            const int j0 = (cu.by() * nw + warp) * kValueKeys, j1 = j0 + kValueKeys < nk ? j0 + kValueKeys : nk;
+            const float* s = a.score + head0 * nk_max;
+            const int mine = j0 + lane % kValueKeys;   // the key of this lane's weight, for head lane / kValueKeys
+            const float weight =
+                lane < per * kValueKeys && mine < nk ? s[size_t(lane / kValueKeys) * nk_max + mine] : 0.0f;
+            float acc[kMaxPer][kLaneHalves];
 #pragma unroll
-            for (int cc = 0; cc < kLaneHalves; ++cc) acc[hp][cc] = 0.0f;
-        long long row = a.ring > 0 ? (lo + j0) % a.ring : lo + j0;
-        float v[kValueKeys][kLaneHalves];
+            for (int hp = 0; hp < kMaxPer; ++hp)
 #pragma unroll
-        for (int u = 0; u < kValueKeys; ++u) {
-            if (j0 + u < j1) {
-                lane_halves(vals + (size_t(row) * a.n_kv + g) * a.dim, lane, lh, v[u]);
-                if (++row == a.ring) row = 0;
+                for (int cc = 0; cc < kLaneHalves; ++cc) acc[hp][cc] = 0.0f;
+            long long row = a.ring > 0 ? (lo + j0) % a.ring : lo + j0;
+            float v[kValueKeys][kLaneHalves];
+#pragma unroll
+            for (int u = 0; u < kValueKeys; ++u) {
+                if (j0 + u < j1) {
+                    lane_halves(vals + (size_t(row) * a.n_kv + g) * a.dim, lane, lh, v[u]);
+                    if (++row == a.ring) row = 0;
+                }
             }
-        }
 #pragma unroll
-        for (int u = 0; u < kValueKeys; ++u) {
-            // the shuffle is the whole sub-group's: j0 + u < j1 is the same for all its lanes
-            if (j0 + u < j1) {
+            for (int u = 0; u < kValueKeys; ++u) {
+                // the shuffle is the whole sub-group's: j0 + u < j1 is the same for all its lanes
+                if (j0 + u < j1) {
 #pragma unroll
-                for (int hp = 0; hp < kMaxPer; ++hp) {
-                    if (hp < per) {
-                        const float w = shfl(weight, hp * kValueKeys + u);
+                    for (int hp = 0; hp < kMaxPer; ++hp) {
+                        if (hp < per) {
+                            const float w = shfl(weight, hp * kValueKeys + u);
 #pragma unroll
-                        for (int cc = 0; cc < kLaneHalves; ++cc) acc[hp][cc] += w * v[u][cc];
+                            for (int cc = 0; cc < kLaneHalves; ++cc) acc[hp][cc] += w * v[u][cc];
+                        }
                     }
                 }
             }
+#pragma unroll
+            for (int hp = 0; hp < kMaxPer; ++hp)
+#pragma unroll
+                for (int cc = 0; cc < kLaneHalves; ++cc)
+                    if (hp < per && cc < lh) sums[(size_t(warp) * per + hp) * a.dim + lane * lh + cc] = acc[hp][cc];
         }
-#pragma unroll
-        for (int hp = 0; hp < kMaxPer; ++hp)
-#pragma unroll
-            for (int cc = 0; cc < kLaneHalves; ++cc)
-                if (hp < per && cc < lh) sums[(size_t(warp) * per + hp) * a.dim + lane * lh + cc] = acc[hp][cc];
         sync_block(it);
         for (int e = tid; e < per * a.dim; e += cu.dx()) {   // value e % dim of head e / dim
             float total = 0.0f;
@@ -454,6 +462,16 @@ void value_launch(const InkAttn& a, const InkAttnRows* rows, int m, int t0, int 
             parts[((head0 + e / a.dim) * n_parts + cu.by()) * a.dim + e % a.dim] = total;
         }
     });
+}
+
+// Two of the kernel's sub-groups a hardware sub-group: on an Arc B390 (UD-Q2_K_XL, 4096 tokens, a token's 48
+// attentions) the value kernel took 2.27 -> 1.92 ms a token (1,024 keys 33.1 -> 27.3 us, 4,100 keys 110 -> 95); four
+// and eight were slower.
+void value_launch(const InkAttn& a, const InkAttnRows* rows, int m, int t0, int nk_max, float* parts, int n_parts,
+                  void* stream) {
+    if (value_warps(a.n_head, a.n_kv, a.dim) % 2 == 0)
+        value_launch_v<2>(a, rows, m, t0, nk_max, parts, n_parts, stream);
+    else value_launch_v<1>(a, rows, m, t0, nk_max, parts, n_parts, stream);
 }
 
 // ink_join_kernel (join_block()): a token's head a work-group, its first `mine` parts added in their order, over

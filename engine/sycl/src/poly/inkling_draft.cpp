@@ -35,11 +35,6 @@
 #include <limits>
 #include <stdexcept>
 
-#ifdef __SYCL_DEVICE_ONLY__
-// SPV_KHR_integer_dot_product's signed 4x8-bit dot; the last argument 0 is PackedVectorFormat4x8Bit
-extern SYCL_EXTERNAL int __spirv_SDotKHR(int, int, int);
-#endif
-
 namespace strata::poly {
 namespace {
 
@@ -317,16 +312,7 @@ inline uint16_t scr_fit(const float* w, float& sh_out) {
     return hs;
 }
 
-// CUDA's __dp4a: c plus four signed bytes times four signed bytes.  On the card through __spirv_SDotKHR, which IGC
-// emits as Xe's dp4a; the byte unpack and multiply-add form (the host's) gave 936 muls and no dp4a in ds_head_base
-inline int dp4a(int a, int b, int c) {
-#ifdef __SYCL_DEVICE_ONLY__
-    return c + __spirv_SDotKHR(a, b, 0);
-#else
-    return c + int(int8_t(a)) * int(int8_t(b)) + int(int8_t(a >> 8)) * int(int8_t(b >> 8)) +
-           int(int8_t(a >> 16)) * int(int8_t(b >> 16)) + int(int8_t(a >> 24)) * int(int8_t(b >> 24));
-#endif
-}
+inline int dp4a(int a, int b, int c) { return c + dot4(a, b); }   // CUDA's __dp4a
 inline float half_lo(sycl::half2 h) { return (float) h[0]; }
 inline float half_hi(sycl::half2 h) { return (float) h[1]; }
 inline float ld_half(const uint8_t* p) { return half_to_float(uint16_t(p[0] | (p[1] << 8))); }

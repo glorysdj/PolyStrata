@@ -35,8 +35,40 @@ template <class K> void with_local(void* stream, sycl::nd_range<3> r, size_t flo
 inline float ldw(const float* w, size_t i) { return w[i]; }
 inline float ldw(const uint16_t* w, size_t i) { return bf16_to_float(w[i]); }
 
+// gemv() for up to kGemvRows tokens a work-group, each weight read once for them: each token's sum the same products
+// added in the same order (a thread's, then block_sum()), so the same bits.  A window of guesses read the matrix again
+// for every token otherwise.  On an Arc B390, 5 tokens: 64 x 2304 53.4 -> 16.9 us, 2304 x 64 36.5 -> 29.8 us,
+// 2304 x 128 69.5 -> 56.6 us (4 a work-group; 8 was slower for few outputs, 2 for many).
+constexpr int kGemvRows = 4;
+template <class W>
+void gemv_rows(const W* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
+    const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
+    with_local(stream, grid(n_out, (rows + kGemvRows - 1) / kGemvRows, 1, threads), 32, [=](sycl::nd_item<3> it, float* part) {
+        const Cu c{it};
+        const int o = c.bx();
+        const int tok0 = c.by() * kGemvRows, nr = rows - tok0 < kGemvRows ? rows - tok0 : kGemvRows;
+        const W* wr = w + size_t(o) * n_in;
+        const size_t x_tok = size_t(n_out / rows_per_x) * n_in;
+        const float* x0 = x + (size_t(tok0) * size_t(n_out / rows_per_x) + size_t(o / rows_per_x)) * n_in;
+        float acc[kGemvRows] = {};
+        for (int i = c.tx(); i < n_in; i += c.dx()) {
+            const float wv = ldw(wr, i);
+#pragma unroll
+            for (int t = 0; t < kGemvRows; ++t)
+                if (t < nr) acc[t] += wv * x0[size_t(t) * x_tok + i];
+        }
+#pragma unroll
+        for (int t = 0; t < kGemvRows; ++t)
+            if (t < nr) {
+                const float s = block_sum(acc[t], part, it, c.dx());
+                if (c.tx() == 0) y[size_t(tok0 + t) * n_out + o] = s;
+            }
+    });
+}
+
 template <class W>
 void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
+    if (rows > 1) return gemv_rows(w, x, y, n_in, n_out, rows_per_x, rows, stream);
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
     with_local(stream, grid(n_out, rows, 1, threads), 32, [=](sycl::nd_item<3> it, float* part) {
         const Cu c{it};
