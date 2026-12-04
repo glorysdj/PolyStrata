@@ -17045,7 +17045,8 @@
    "name": "STRATA_INK_DOWN_ROWS",
    "backends": [
     "cuda-hip",
-    "metal"
+    "metal",
+    "sycl"
    ],
    "reads": [
     {
@@ -17058,6 +17059,12 @@
      "file": "engine/metal/src/poly/inkling.cpp",
      "line": 340,
      "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/inkling.cpp",
+     "line": 1211,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -17084,13 +17091,20 @@
   {
    "name": "STRATA_INK_FAST_CTRL",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/inkling2.cu",
      "line": 805,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/inkling.cpp",
+     "line": 470,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -17118,7 +17132,8 @@
    "name": "STRATA_INK_FLASH",
    "backends": [
     "cuda-hip",
-    "hip"
+    "hip",
+    "sycl"
    ],
    "reads": [
     {
@@ -17143,6 +17158,12 @@
      "file": "engine/src/poly/inkling2_test.cu",
      "line": 1447,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/inkling_attend.cpp",
+     "line": 957,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -17439,13 +17460,20 @@
   {
    "name": "STRATA_INK_SCORE_STEPS",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/inkling2.cu",
      "line": 4398,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/inkling_attend.cpp",
+     "line": 490,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -52823,6 +52851,12 @@
      "line": 72,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/runtime.cpp",
+     "line": 131,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -52938,11 +52972,17 @@
      "line": 91,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/runtime.cpp",
+     "line": 152,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
    "parse": "int",
    "default_state": null,
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],

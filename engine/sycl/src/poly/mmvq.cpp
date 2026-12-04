@@ -10,6 +10,7 @@
 #include "strata/quant/strata-quant-common.h"
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/gpu/runtime.hpp"
 
 #include <cstdlib>
@@ -31,8 +32,8 @@ constexpr int MAX_COLS = 8;
 constexpr float kHalfMax = 65504.0f;
 inline float q8_1_finite(float v) { return sycl::fabs(v) > kHalfMax ? sycl::copysign(kHalfMax, v) : v; }
 
-inline void quantize_one(const float* x, block_q8_1* y, int i) {
-    const float xi = x[i];
+// Value xi, the i-th of the rows, into its Q8_1 block; a sub-group's 32 lanes hold one block.
+inline void quantize_value(float xi, block_q8_1* y, int i) {
     const float amax = warp_max(sycl::fabs(xi));
     const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);
@@ -44,6 +45,7 @@ inline void quantize_one(const float* x, block_q8_1* y, int i) {
     y[i / 32].qs[i % 32] = q;
     if (i % 32 == 0) y[i / 32].ds = sycl::half2(sycl::half(q8_1_finite(d)), sycl::half(q8_1_finite(sum)));
 }
+inline void quantize_one(const float* x, block_q8_1* y, int i) { quantize_value(x[i], y, i); }
 
 // ---- a weight row against its Q8_1 input, LPB lanes a block
 //
@@ -338,6 +340,247 @@ template <> struct Fmt<17> {
     }
     static float lane(const uint8_t* b, int s, const block_q8_1* y, const uint32_t* tab) { return dot(load(b, s, tab), y); }
 };
+// NVFP4: 64-value blocks of four 16-value sub-blocks, a UE4M3 scale byte each, then the E2M1 codes split-half as
+// Q4_0's (byte k of a sub-block: value k in the low nibble, value k + 8 in the high one).  4 lanes a block; lane s takes
+// sub-block s against half s % 2 of Q8_1 block s / 2.  CUDA's vec_dot_nvfp4_q8_1 (iq_kernels.cu): kvalues_fp4's values,
+// which are the E2M1 values doubled, and ggml's ue4m3 scale halved (ggml_ue4m3_to_fp32: 0 and 0x7F give 0).
+inline float ue4m3_half(uint32_t x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const uint32_t e = (x >> 3) & 0xF, m = x & 7;   // 2^(e-8) (1 + m/8), or m 2^-10 for e 0: exact in a float
+    return e == 0 ? float(m) * 0.0009765625f : sycl::bit_cast<float>(((e + 119u) << 23) | (m << 20));
+}
+inline int fp4_value(uint32_t c) {   // kvalues_fp4[c]: 0, 1, 2, 3, 4, 6, 8, 12, then the same negated
+    const int v = int(((c & 4 ? 0x0C080604u : 0x03020100u) >> (8 * (c & 3))) & 0xFF);
+    return c & 8 ? -v : v;
+}
+// Four codes, one a byte's low nibble, to their kvalues_fp4 values a byte, all four at once: the magnitude m (0..7) gives
+// m, plus m - 4 from 5 on (4, 6, 8 for 4, 5, 6), plus 2 more for 7 (12); then the bytes whose sign bit is set negated.
+inline uint32_t fp4_nibbles(uint32_t c) {
+    const uint32_t m = c & 0x07070707u, b2 = (m >> 2) & 0x01010101u;
+    const uint32_t v = m + (m & 0x03030303u & (b2 * 3u)) + ((m & (m >> 1) & b2) << 1);
+    const uint32_t s = ((c >> 3) & 0x01010101u) * 0xFFu;
+    return (v & ~s) | (uint32_t(sub_bytes(0, int(v))) & s);
+}
+inline void fp4_bytes(uint32_t q, int& lo, int& hi) {   // 4 code bytes: their low nibbles' values and their high ones'
+    lo = int(fp4_nibbles(q & 0x0F0F0F0Fu)), hi = int(fp4_nibbles((q >> 4) & 0x0F0F0F0Fu));
+}
+template <> struct Fmt<40> {
+    static constexpr int QK = 64, BYTES = sizeof(block_nvfp4), LPB = 4;
+    struct W { int l0, h0, l1, h1, s; float d; };
+    static W load(const uint8_t* b, int s, const uint32_t*) {
+        const uint8_t* q = b + 4 + 8 * s;   // 2-byte loads: the blocks of a mixed expert blob may lie 2-byte aligned
+        W w;
+        fp4_bytes(uint32_t(ld16x2(q)), w.l0, w.h0);       // values 0..3 and 8..11
+        fp4_bytes(uint32_t(ld16x2(q + 4)), w.l1, w.h1);   // values 4..7 and 12..15
+        w.s = s;
+        w.d = ue4m3_half(b[s]);
+        return w;
+    }
+    static float dot(const W& w, const block_q8_1* y) {
+        const block_q8_1& yb = y[w.s / 2];
+        const int i8 = 4 * (w.s % 2);
+        const int sum = dp4(w.l0, xq(yb, i8)) + dp4(w.h0, xq(yb, i8 + 2)) + dp4(w.l1, xq(yb, i8 + 1)) +
+                        dp4(w.h1, xq(yb, i8 + 3));
+        return w.d * xd(yb) * (float) sum;
+    }
+    static float lane(const uint8_t* b, int s, const block_q8_1* y, const uint32_t* tab) { return dot(load(b, s, tab), y); }
+};
+// The 256-value i-quants below: 16 lanes a block; lane s takes half s % 2 (16 values, four 32-bit groups of codes) of
+// 32-value sub-block s / 2, against the input's codes 4 (s % 2) .. 4 (s % 2) + 3 of Q8_1 block s / 2.  Each scale is
+// the float formula of ggml's dequantize_row (as IQ2_XS's above), so the products are the dequantized values'.
+inline float i16_dot(const int (&v)[4], int ib, int hl, float db, const block_q8_1* y) {
+    const block_q8_1& yb = y[ib];
+    const int sum = dp4(v[0], xq(yb, 4 * hl)) + dp4(v[1], xq(yb, 4 * hl + 1)) + dp4(v[2], xq(yb, 4 * hl + 2)) +
+                    dp4(v[3], xq(yb, 4 * hl + 3));
+    return db * (xd(yb) * (float) sum);
+}
+
+// IQ2_XXS: a sub-block's 8 bytes are four 8-bit grid indices (8 values each), then 4 sign groups of 7 bits and the scale
+template <> struct Fmt<16> {
+    static constexpr int QK = 256, BYTES = sizeof(block_iq2_xxs), LPB = 16;
+    struct W { int v[4], ib, hl; float db; };
+    static W load(const uint8_t* bp, int s, const uint32_t*) {
+        const block_iq2_xxs& b = *reinterpret_cast<const block_iq2_xxs*>(bp);
+        const uint8_t* q = reinterpret_cast<const uint8_t*>(b.qs) + 8 * (s / 2);
+        W w;
+        w.ib = s / 2, w.hl = s % 2;
+        const uint32_t g = uint32_t(ld16x2(q)), aux = uint32_t(ld16x2(q + 4));
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int l = 2 * w.hl + k;
+            const uint64_t e = iq2xxs_grid[(g >> (8 * l)) & 0xFF];
+            const int signs = ksigns(int((aux >> (7 * l)) & 127));
+            w.v[2 * k] = signed4(uint32_t(e), signs);
+            w.v[2 * k + 1] = signed4(uint32_t(e >> 32), signs >> 4);
+        }
+        w.db = (float) b.d * (0.5f + (float) (aux >> 28)) * 0.25f;
+        return w;
+    }
+    static float dot(const W& w, const block_q8_1* y) { return i16_dot(w.v, w.ib, w.hl, w.db, y); }
+    static float lane(const uint8_t* b, int s, const block_q8_1* y, const uint32_t* tab) { return dot(load(b, s, tab), y); }
+};
+
+// IQ2_S: 10-bit grid indices (a low byte in qs, two high bits a group in qh), a sign byte a group, two 4-bit scales
+// a sub-block (one a half)
+template <> struct Fmt<22> {
+    static constexpr int QK = 256, BYTES = sizeof(block_iq2_s), LPB = 16;
+    struct W { int v[4], ib, hl; float db; };
+    static W load(const uint8_t* bp, int s, const uint32_t*) {
+        const block_iq2_s& b = *reinterpret_cast<const block_iq2_s*>(bp);
+        W w;
+        w.ib = s / 2, w.hl = s % 2;
+        const uint32_t g = uint32_t(ld16x2(b.qs + 4 * w.ib)), sg = uint32_t(ld16x2(b.qs + 32 + 4 * w.ib));
+        const int qh = b.qh[w.ib];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int l = 2 * w.hl + k;
+            const uint64_t e = iq2s_grid[((g >> (8 * l)) & 0xFF) | ((qh << (8 - 2 * l)) & 0x300)];
+            const int signs = int((sg >> (8 * l)) & 0xFF);
+            w.v[2 * k] = signed4(uint32_t(e), signs);
+            w.v[2 * k + 1] = signed4(uint32_t(e >> 32), signs >> 4);
+        }
+        w.db = (float) b.d * (0.5f + float((b.scales[w.ib] >> (4 * w.hl)) & 0xF)) * 0.25f;
+        return w;
+    }
+    static float dot(const W& w, const block_q8_1* y) { return i16_dot(w.v, w.ib, w.hl, w.db, y); }
+    static float lane(const uint8_t* b, int s, const block_q8_1* y, const uint32_t* tab) { return dot(load(b, s, tab), y); }
+};
+
+// IQ3_S: 9-bit grid indices (4 values each; a low byte in qs, the high bit in qh), a sign byte a group of 8, a 4-bit
+// scale a sub-block (d (1 + 2 ls))
+template <> struct Fmt<21> {
+    static constexpr int QK = 256, BYTES = sizeof(block_iq3_s), LPB = 16;
+    struct W { int v[4], ib, hl; float db; };
+    static W load(const uint8_t* bp, int s, const uint32_t*) {
+        const block_iq3_s& b = *reinterpret_cast<const block_iq3_s*>(bp);
+        W w;
+        w.ib = s / 2, w.hl = s % 2;
+        const uint32_t g = uint32_t(ld16x2(b.qs + 8 * w.ib + 4 * w.hl)), sg = uint32_t(ld16x2(b.signs + 4 * w.ib));
+        const int qh = b.qh[w.ib];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int l = 2 * w.hl + k;
+            const uint32_t g1 = iq3s_grid[((g >> (16 * k)) & 0xFF) | ((qh << (8 - 2 * l)) & 0x100)];
+            const uint32_t g2 = iq3s_grid[((g >> (16 * k + 8)) & 0xFF) | ((qh << (7 - 2 * l)) & 0x100)];
+            const int signs = int((sg >> (8 * l)) & 0xFF);
+            w.v[2 * k] = signed4(g1, signs);
+            w.v[2 * k + 1] = signed4(g2, signs >> 4);
+        }
+        w.db = (float) b.d * float(1 + 2 * ((b.scales[w.ib / 2] >> (4 * (w.ib % 2))) & 0xF));
+        return w;
+    }
+    static float dot(const W& w, const block_q8_1* y) { return i16_dot(w.v, w.ib, w.hl, w.db, y); }
+    static float lane(const uint8_t* b, int s, const block_q8_1* y, const uint32_t* tab) { return dot(load(b, s, tab), y); }
+};
+
+// IQ1_S: 11-bit grid indices (8 values of -1, 0, 1; a low byte in qs, three high bits in qh), a 3-bit scale and a
+// shift sign a sub-block: d (2 ls + 1) (v + delta).  The shift's sum is the input codes' own (dp4 by ones), exact.
+template <> struct Fmt<19> {
+    static constexpr int QK = 256, BYTES = sizeof(block_iq1_s), LPB = 16;
+    struct W { int v[4], ib, hl; float dl, delta; };
+    static W load(const uint8_t* bp, int s, const uint32_t*) {
+        const block_iq1_s& b = *reinterpret_cast<const block_iq1_s*>(bp);
+        W w;
+        w.ib = s / 2, w.hl = s % 2;
+        const int qh = b.qh[w.ib];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int l = 2 * w.hl + k;
+            // iq1s_grid_gpu: value + 1 in 4-bit fields, values 0..3 in the low nibbles, 4..7 in the high ones
+            const uint32_t e = iq1s_grid_gpu[b.qs[4 * w.ib + l] | (((qh >> (3 * l)) & 7) << 8)];
+            w.v[2 * k] = int(e & 0x0F0F0F0Fu);
+            w.v[2 * k + 1] = int((e >> 4) & 0x0F0F0F0Fu);
+        }
+        w.dl = (float) b.d * float(2 * ((qh >> 12) & 7) + 1);
+        w.delta = qh & 0x8000 ? -IQ1S_DELTA : IQ1S_DELTA;
+        return w;
+    }
+    static float dot(const W& w, const block_q8_1* y) {
+        const block_q8_1& yb = y[w.ib];
+        int sum = 0, sq = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int x = xq(yb, 4 * w.hl + k);
+            sum += dp4(w.v[k], x);
+            sq += dp4(0x01010101, x);
+        }
+        return w.dl * (xd(yb) * ((float) (sum - sq) + w.delta * (float) sq));   // sum - sq: the values' own (v + 1 - 1)
+    }
+    static float lane(const uint8_t* b, int s, const block_q8_1* y, const uint32_t* tab) { return dot(load(b, s, tab), y); }
+};
+
+// IQ4_NL: 32-value blocks, Q4_0's split halves (byte k: value k low, value k + 16 high) through kvalues_iq4nl (the
+// local table IQ4_XS's).  4 lanes a block; lane s takes bytes 4s .. 4s + 3.
+template <> struct Fmt<20> {
+    static constexpr int QK = 32, BYTES = sizeof(block_iq4_nl), LPB = 4;
+    struct W { int lo, hi, s; float d; };
+    static W load(const uint8_t* bp, int s, const uint32_t* tab) {
+        const block_iq4_nl& b = *reinterpret_cast<const block_iq4_nl*>(bp);
+        W w;
+        iq4_bytes(uint32_t(ld16x2(b.qs + 4 * s)), tab, w.lo, w.hi);
+        w.s = s;
+        w.d = (float) b.d;
+        return w;
+    }
+    static float dot(const W& w, const block_q8_1* y) {
+        const int sum = dp4(w.lo, xq(*y, w.s)) + dp4(w.hi, xq(*y, 4 + w.s));
+        return w.d * (xd(*y) * (float) sum);
+    }
+    static float lane(const uint8_t* b, int s, const block_q8_1* y, const uint32_t* tab) { return dot(load(b, s, tab), y); }
+};
+
+// MXFP4: 17-byte blocks (byte loads) of an E8M0 exponent and 32 E2M1 codes in IQ4_NL's split halves; kvalues_fp4's
+// doubled values times ggml's E8M0 half (GGML_E8M0_TO_FP32_HALF)
+inline float e8m0_half(uint32_t x) { return sycl::bit_cast<float>(x < 2 ? 0x00200000u << x : (x - 1) << 23); }
+template <> struct Fmt<39> {
+    static constexpr int QK = 32, BYTES = sizeof(block_mxfp4), LPB = 4;
+    struct W { int lo, hi, s; float d; };
+    static W load(const uint8_t* bp, int s, const uint32_t*) {
+        const uint8_t* q = bp + 1 + 4 * s;
+        W w;
+        fp4_bytes(uint32_t(q[0]) | (uint32_t(q[1]) << 8) | (uint32_t(q[2]) << 16) | (uint32_t(q[3]) << 24), w.lo, w.hi);
+        w.s = s;
+        w.d = e8m0_half(bp[0]);
+        return w;
+    }
+    static float dot(const W& w, const block_q8_1* y) {
+        const int sum = dp4(w.lo, xq(*y, w.s)) + dp4(w.hi, xq(*y, 4 + w.s));
+        return w.d * (xd(*y) * (float) sum);
+    }
+    static float lane(const uint8_t* b, int s, const block_q8_1* y, const uint32_t* tab) { return dot(load(b, s, tab), y); }
+};
+
+// Q2_0 (Strata's): 64-value blocks of 2-bit codes in order (value j: bits 2 (j % 4) of byte j / 4), code - 1 times d.
+// 4 lanes a block; lane s takes 16 values against half s % 2 of Q8_1 block s / 2.
+inline uint32_t q2_0_decode4(uint32_t c) {   // a byte's four codes to four signed bytes, code - 1 each
+    c &= 255;
+    c = (c | (c << 12)) & 0x000F000Fu;
+    c = (c | (c << 6)) & 0x03030303u;
+    return (c + 0x7F7F7F7Fu) ^ 0x80808080u;
+}
+template <> struct Fmt<42> {
+    static constexpr int QK = 64, BYTES = sizeof(block_q2_0), LPB = 4;
+    struct W { int v[4], s; float d; };
+    static W load(const uint8_t* bp, int s, const uint32_t*) {
+        const block_q2_0& b = *reinterpret_cast<const block_q2_0*>(bp);
+        const uint32_t c = uint32_t(ld16x2(b.qs + 4 * s));
+        W w;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) w.v[k] = int(q2_0_decode4(c >> (8 * k)));
+        w.s = s;
+        w.d = (float) b.d;
+        return w;
+    }
+    static float dot(const W& w, const block_q8_1* y) {
+        const block_q8_1& yb = y[w.s / 2];
+        const int i8 = 4 * (w.s % 2);
+        const int sum = dp4(w.v[0], xq(yb, i8)) + dp4(w.v[1], xq(yb, i8 + 1)) + dp4(w.v[2], xq(yb, i8 + 2)) +
+                        dp4(w.v[3], xq(yb, i8 + 3));
+        return w.d * (xd(yb) * (float) sum);
+    }
+    static float lane(const uint8_t* b, int s, const block_q8_1* y, const uint32_t* tab) { return dot(load(b, s, tab), y); }
+};
+
 // One row a sub-group; `cols` input columns (Q8_1, n_in / 32 blocks each) into y (n_out a column).
 template <int TYPE>
 inline void row_dot(const uint8_t* w, const block_q8_1* x, float* y, int n_in, int n_out, int cols, int row,
@@ -360,7 +603,7 @@ inline void row_dot(const uint8_t* w, const block_q8_1* x, float* y, int n_in, i
 
 // A launch of groups_x x groups_y work-groups of ROWS sub-groups.  The formats that look codes up in a table (IQ3_XXS's
 // codebook, IQ4_XS's values a byte) have it copied to the work-group's local memory first.  body(item, table).
-template <int TYPE> constexpr bool kTable = TYPE == 18 || TYPE == 23;
+template <int TYPE> constexpr bool kTable = TYPE == 18 || TYPE == 23 || TYPE == 20;
 template <int TYPE, class B> void run(Q qq, int groups_x, int groups_y, B body) {
     if constexpr (kTable<TYPE>) {
         qq.submit([&](sycl::handler& h) {
@@ -434,8 +677,9 @@ template <int TYPE> void launch_slots(const SlotMats& m, int count, int n_in, in
 
 int block_elems(int type) {
     switch (type) {
-    case 8: return 32;
-    case 10: case 11: case 12: case 13: case 14: case 17: case 18: case 23: return 256;
+    case 8: case 20: case 39: return 32;
+    case 10: case 11: case 12: case 13: case 14: case 16: case 17: case 18: case 19: case 21: case 22: case 23: return 256;
+    case 40: case 42: return 64;
     default: return 0;
     }
 }
@@ -456,6 +700,14 @@ template <class F> void by_type(int type, F&& f) {
     case 17: f(std::integral_constant<int, 17>{}); break;
     case 18: f(std::integral_constant<int, 18>{}); break;
     case 23: f(std::integral_constant<int, 23>{}); break;
+    case 40: f(std::integral_constant<int, 40>{}); break;
+    case 16: f(std::integral_constant<int, 16>{}); break;
+    case 19: f(std::integral_constant<int, 19>{}); break;
+    case 20: f(std::integral_constant<int, 20>{}); break;
+    case 21: f(std::integral_constant<int, 21>{}); break;
+    case 22: f(std::integral_constant<int, 22>{}); break;
+    case 39: f(std::integral_constant<int, 39>{}); break;
+    case 42: f(std::integral_constant<int, 42>{}); break;
     default: throw std::invalid_argument("strata-poly sycl: no MMVQ for GGML type " + std::to_string(type));
     }
 }
@@ -474,6 +726,17 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     q(stream).parallel_for(grid((n + QUANT_THREADS - 1) / QUANT_THREADS, 1, 1, QUANT_THREADS), [=](sycl::nd_item<3> it) STRATA_SG32 {
         const int i = int(it.get_global_id(2));
         if (i < n) quantize_one(x, y, i);   // n is a multiple of 32: whole sub-groups leave
+    });
+}
+
+// silu(gate) * up of `ncols` rows quantized as they are made (native_mmvq.cu's native_swiglu_quantize_q8_1_kernel)
+void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1, int n_in, int ncols, void* stream) {
+    if (n_in <= 0 || n_in % 32 || ncols < 1) throw std::invalid_argument("native_swiglu_quantize_q8_1 shape");
+    const int n = n_in * ncols;
+    auto* y = static_cast<block_q8_1*>(x_q8_1);
+    q(stream).parallel_for(grid((n + QUANT_THREADS - 1) / QUANT_THREADS, 1, 1, QUANT_THREADS), [=](sycl::nd_item<3> it) STRATA_SG32 {
+        const int i = int(it.get_global_id(2));
+        if (i < n) quantize_value(silu(gate[i]) * up[i], y, i);   // n is a multiple of 32: whole sub-groups leave
     });
 }
 
@@ -594,6 +857,11 @@ bool native_mmvq_slots(int ggml_type, const MmvqSlots& slots, int count, int n_i
     return true;
 }
 
+// CUDA's and HIP's int8 tensor-core GEMM of the IQ formats (i8_mma.cuh), which a model's engine switches per type at
+// load (inkling2.cpp).  This port has no such kernel: its prompt products are Mmq's (below) whatever these say.
+void gemm_iq_i8_turing(bool) {}
+void gemm_iq_i8_allow(int, bool) {}
+
 // The same kernels either way on SYCL: the wide CUDA layout is a CUDA scheduling choice.
 bool native_mmvq_slots_wide() { return false; }
 
@@ -632,8 +900,9 @@ constexpr int MMQ_TOKENS = 64;   // a work-group's rows of xq
 
 int mmq_block(int type) {
     switch (type) {
-    case 8: return 32;
-    case 10: case 11: case 12: case 13: case 14: case 17: case 18: case 23: return 256;
+    case 8: case 20: case 39: return 32;
+    case 10: case 11: case 12: case 13: case 14: case 16: case 17: case 18: case 19: case 21: case 22: case 23: return 256;
+    case 40: case 42: return 64;
     default: return 0;
     }
 }
@@ -763,6 +1032,62 @@ template <> inline float deq<17>(const uint8_t* bp, int j, int l) {
     const float db = (float) b.d * (0.5f + float((b.scales[j] >> (4 * (l / 16))) & 0xF)) * 0.25f;
     return db * float((signs >> k) & 1 ? -v : v);
 }
+template <> inline float deq<40>(const uint8_t* bp, int j, int l) {   // ggml's dequantize_row_nvfp4
+    const int v = 32 * j + l, sb = v / 16, k = v % 16;
+    const uint8_t q = bp[4 + 8 * sb + (k & 7)];
+    return float(strata::kernels::fp4_value(k < 8 ? q & 0xF : q >> 4)) * strata::kernels::ue4m3_half(bp[sb]);
+}
+template <> inline float deq<16>(const uint8_t* bp, int j, int l) {
+    const block_iq2_xxs& b = *reinterpret_cast<const block_iq2_xxs*>(bp);
+    const uint8_t* q = reinterpret_cast<const uint8_t*>(b.qs) + 8 * j;
+    uint32_t aux;
+    std::memcpy(&aux, q + 4, 4);
+    const int g = l / 8, k = l % 8;
+    const int v = int((iq2xxs_grid[q[g]] >> (8 * k)) & 0xFF);
+    const int signs = strata::kernels::ksigns(int((aux >> (7 * g)) & 127));
+    const float db = (float) b.d * (0.5f + (float) (aux >> 28)) * 0.25f;
+    return db * float((signs >> k) & 1 ? -v : v);
+}
+template <> inline float deq<22>(const uint8_t* bp, int j, int l) {
+    const block_iq2_s& b = *reinterpret_cast<const block_iq2_s*>(bp);
+    const int g = l / 8, k = l % 8;
+    const int v = int((iq2s_grid[b.qs[4 * j + g] | ((b.qh[j] << (8 - 2 * g)) & 0x300)] >> (8 * k)) & 0xFF);
+    const int signs = b.qs[32 + 4 * j + g];
+    const float db = (float) b.d * (0.5f + float((b.scales[j] >> (4 * (l / 16))) & 0xF)) * 0.25f;
+    return db * float((signs >> k) & 1 ? -v : v);
+}
+template <> inline float deq<21>(const uint8_t* bp, int j, int l) {
+    const block_iq3_s& b = *reinterpret_cast<const block_iq3_s*>(bp);
+    const int g = l / 8, k = l % 8, h = k / 4;   // group g's grid entry h (2g + h of the sub-block's 8)
+    const int idx = b.qs[8 * j + 2 * g + h] | ((b.qh[j] << (8 - 2 * g - h)) & 0x100);
+    const int v = int((iq3s_grid[idx] >> (8 * (k % 4))) & 0xFF);
+    const int signs = b.signs[4 * j + g];
+    const float db = (float) b.d * float(1 + 2 * ((b.scales[j / 2] >> (4 * (j % 2))) & 0xF));
+    return db * float((signs >> k) & 1 ? -v : v);
+}
+template <> inline float deq<19>(const uint8_t* bp, int j, int l) {
+    const block_iq1_s& b = *reinterpret_cast<const block_iq1_s*>(bp);
+    const int g = l / 8, k = l % 8, qh = b.qh[j];
+    const uint32_t e = iq1s_grid_gpu[b.qs[4 * j + g] | (((qh >> (3 * g)) & 7) << 8)];
+    const int v = int((e >> (8 * (k % 4) + 4 * (k / 4))) & 0xF) - 1;
+    const float dl = (float) b.d * float(2 * ((qh >> 12) & 7) + 1);
+    const float delta = qh & 0x8000 ? -IQ1S_DELTA : IQ1S_DELTA;
+    return dl * ((float) v + delta);
+}
+template <> inline float deq<20>(const uint8_t* bp, int, int l) {
+    const block_iq4_nl& b = *reinterpret_cast<const block_iq4_nl*>(bp);
+    const uint8_t q = b.qs[l & 15];
+    return (float) b.d * float(kvalues_iq4nl[l < 16 ? q & 0xF : q >> 4]);
+}
+template <> inline float deq<39>(const uint8_t* bp, int, int l) {
+    const uint8_t q = bp[1 + (l & 15)];
+    return float(strata::kernels::fp4_value(l < 16 ? q & 0xF : q >> 4)) * strata::kernels::e8m0_half(bp[0]);
+}
+template <> inline float deq<42>(const uint8_t* bp, int j, int l) {
+    const block_q2_0& b = *reinterpret_cast<const block_q2_0*>(bp);
+    const int v = 32 * j + l;
+    return (float) b.d * float(((b.qs[v / 4] >> (2 * (v % 4))) & 3) - 1);
+}
 template <int TYPE> void dequant_halves(const uint8_t* w, sycl::half* out, int w_rows, int w_cols, void* stream) {
     using F = Fmt<TYPE>;
     const size_t n = size_t(w_rows) * size_t(w_cols);
@@ -790,6 +1115,14 @@ template <class Fn> void mmq_by_type(int type, Fn&& f) {
     case 17: f(std::integral_constant<int, 17>{}); break;
     case 18: f(std::integral_constant<int, 18>{}); break;
     case 23: f(std::integral_constant<int, 23>{}); break;
+    case 40: f(std::integral_constant<int, 40>{}); break;
+    case 16: f(std::integral_constant<int, 16>{}); break;
+    case 19: f(std::integral_constant<int, 19>{}); break;
+    case 20: f(std::integral_constant<int, 20>{}); break;
+    case 21: f(std::integral_constant<int, 21>{}); break;
+    case 22: f(std::integral_constant<int, 22>{}); break;
+    case 39: f(std::integral_constant<int, 39>{}); break;
+    case 42: f(std::integral_constant<int, 42>{}); break;
     default: throw std::runtime_error("Mmq: no SYCL product for GGML type " + std::to_string(type));
     }
 }
@@ -1308,6 +1641,27 @@ template <int TYPE> constexpr bool kKParts = TYPE == 11 || TYPE == 12 || TYPE ==
 #else
 template <int TYPE> constexpr bool kKParts = TYPE == 14;
 #endif
+// NVFP4: piece s is sub-block s (values 16 s .. 16 s + 15), its scale byte s and code bytes 4 + 8 s .. 11 + 8 s: read
+// once (2-byte loads: an expert blob's blocks may lie 2-byte aligned), then deq<40>'s float(fp4_value) * ue4m3_half a
+// value, so the same halves.  The generic Raw below read the bytes and decoded the scale again for each of the 16.
+template <> struct Raw<40> {
+    uint32_t q0, q1;
+    float d;
+    static Raw load(const uint8_t* bp, int s) {
+        const uint8_t* q = bp + 4 + 8 * s;
+        return {uint32_t(strata::kernels::ld16x2(q)), uint32_t(strata::kernels::ld16x2(q + 4)), strata::kernels::ue4m3_half(bp[s])};
+    }
+    void put(int s, const uint32_t*, sycl::half* col) const {
+        sycl::vec<sycl::half, 16> o;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t byte = ((k < 4 ? q0 : q1) >> (8 * (k & 3))) & 0xFF;
+            o[k] = sycl::half(float(strata::kernels::fp4_value(byte & 0xF)) * d);
+            o[k + 8] = sycl::half(float(strata::kernels::fp4_value(byte >> 4)) * d);
+        }
+        *reinterpret_cast<sycl::vec<sycl::half, 16>*>(col + 16 * (s % 2)) = o;
+    }
+};
 template <int TYPE> struct Raw {   // the other formats: ggml's dequantize formula a value, on the block where it lies
     const uint8_t* bp;
     static Raw load(const uint8_t* bp, int) { return {bp}; }

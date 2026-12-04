@@ -1,5 +1,5 @@
 // engine/sycl/poly_tests/mmvq_test.cpp - native_mmvq on SYCL against the host: random blocks of every format the port takes (their
-// fp16 scales set to small finite values), dequantized by strata_quant, times the Q8_1 input the card quantized,
+// fp16 scales, or NVFP4's UE4M3 scale bytes, set to small finite values), dequantized by strata_quant, times the Q8_1 input the card quantized,
 // summed in double.  Fails past a relative error of 1e-5 of the row's sum of magnitudes.
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/quant/dequant.hpp"
@@ -14,7 +14,7 @@
 
 namespace strata::gpu { sycl::queue& sycl_queue(void*); }
 
-struct Fmt { int type, qk, bytes; std::vector<int> half_at; const char* name; };
+struct Fmt { int type, qk, bytes; std::vector<int> half_at; const char* name; int ue4m3 = 0; int e8m0 = 0; };
 
 int main() {
     using namespace strata::kernels;
@@ -23,6 +23,9 @@ int main() {
         {8, 32, 34, {0}, "Q8_0"},       {11, 256, 110, {108}, "Q3_K"}, {12, 256, 144, {0, 2}, "Q4_K"},
         {13, 256, 176, {0, 2}, "Q5_K"}, {14, 256, 210, {208}, "Q6_K"}, {18, 256, 98, {0}, "IQ3_XXS"},
         {23, 256, 136, {0}, "IQ4_XS"},  {10, 256, 84, {80, 82}, "Q2_K"}, {17, 256, 74, {0}, "IQ2_XS"},
+        {40, 64, 36, {}, "NVFP4", 4},   {16, 256, 66, {0}, "IQ2_XXS"}, {22, 256, 82, {0}, "IQ2_S"},
+        {21, 256, 110, {0}, "IQ3_S"},  {19, 256, 50, {0}, "IQ1_S"},  {20, 32, 18, {0}, "IQ4_NL"},
+        {39, 32, 17, {}, "MXFP4", 0, 1}, {42, 64, 18, {0}, "Q2_0"},
     };
     std::mt19937 rng(7);
     std::uniform_real_distribution<float> u(-1.f, 1.f);
@@ -38,6 +41,10 @@ int main() {
                     const sycl::half h(0.001f + 0.01f * std::fabs(u(rng)));
                     std::memcpy(&w[blk * f.bytes + at], &h, 2);
                 }
+            for (size_t blk = 0; blk < w.size() / f.bytes; ++blk)   // UE4M3 scale bytes (NVFP4's four): 2^-3 to about 2^-1
+                for (int k = 0; k < f.ue4m3; ++k) w[blk * f.bytes + k] = uint8_t(0x28 + rng() % 0x10);
+            for (size_t blk = 0; f.e8m0 && blk < w.size() / f.bytes; ++blk)   // MXFP4's E8M0 exponent: 2^-9 to 2^-2
+                w[blk * f.bytes] = uint8_t(118 + rng() % 8);
             std::vector<float> x(size_t(n_in) * cols);
             for (auto& v : x) v = u(rng) * 3.f;
             const size_t qb = native_q8_1_bytes(n_in, cols);

@@ -22,12 +22,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <thread>
+#include <vector>
 
 #include <pthread.h>
 #include <signal.h>
@@ -37,14 +40,19 @@ namespace sx = sycl::ext::oneapi::experimental;
 
 namespace strata::gpu {
 
+struct GraphImpl;
 struct EventImpl {
     sycl::event ev;
     bool recorded = false;
+    GraphImpl* graph = nullptr;   // recorded on a stream that was being captured into this graph
     std::chrono::steady_clock::time_point host_time{};
 };
 struct GraphImpl {
     sx::command_graph<sx::graph_state::modifiable> g;
     size_t nodes = 0;
+    sycl::queue* home = nullptr;          // the stream being captured
+    std::vector<sycl::queue*> joined;     // other streams a fork brought into the capture (stream_wait_event)
+    std::unordered_set<EventImpl*> events;   // the events recorded while it was captured, which point back to it
 };
 struct GraphExecImpl {
     sx::command_graph<sx::graph_state::executable> x;
@@ -67,9 +75,25 @@ sycl::queue& default_queue() {
     if (g_ending.load(std::memory_order_acquire)) held();
     return any_queue();
 }
+// A stream that joined a capture (stream_wait_event) puts its work on the captured stream until the capture ends:
+// one queue in the graph, in the order the work was given.  A second queue recorded into the same graph made its
+// fork and join edges between queues, which made a token of Inkling 2 Mini 9% slower with graphs than without
+// (its sink's and taps' products on the side stream, Inkling2::fork()).
+std::atomic<int> g_redirects{0};
+std::mutex& redirect_mu() { static std::mutex m; return m; }
+std::unordered_map<sycl::queue*, sycl::queue*>& redirects() {
+    static std::unordered_map<sycl::queue*, sycl::queue*> r;
+    return r;
+}
 sycl::queue& q_of(Stream s) {
     if (g_ending.load(std::memory_order_acquire)) held();
-    return s ? *reinterpret_cast<sycl::queue*>(s) : any_queue();
+    sycl::queue* q = s ? reinterpret_cast<sycl::queue*>(s) : &any_queue();
+    if (g_redirects.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lk(redirect_mu());
+        auto it = redirects().find(q);
+        if (it != redirects().end()) return *it->second;
+    }
+    return *q;
 }
 }  // namespace
 
@@ -84,6 +108,22 @@ std::unordered_set<sycl::queue*>& streams() { static std::unordered_set<sycl::qu
 // the stream being recorded into each graph (CUDA's thread-local capture mode: one capture per stream)
 std::mutex& capture_mu() { static std::mutex m; return m; }
 std::unordered_map<sycl::queue*, GraphImpl*>& captures() { static std::unordered_map<sycl::queue*, GraphImpl*> c; return c; }
+
+// With capture_mu held.  An event recorded during a capture belongs to it (EventImpl::graph); when the capture ends
+// or its graph goes, the event is as never recorded, as CUDA has no use for a captured event outside its graph: a
+// later wait on it does nothing, and it points at no graph that may be gone.
+void forget_events(GraphImpl* g) {
+    for (EventImpl* e : g->events) {
+        e->graph = nullptr;
+        e->recorded = false;
+    }
+    g->events.clear();
+}
+// with capture_mu held: e no longer belongs to the capture it was recorded in, if any
+void detach_event(EventImpl* e) {
+    if (e->graph) e->graph->events.erase(e);
+    e->graph = nullptr;
+}
 
 template <class F> Error guarded(F&& f) {
     try {
@@ -277,13 +317,51 @@ Error free_host(void* p) {
     return guarded([&] { sycl::free(p, default_queue()); });
 }
 Error host_device_pointer_raw(void** dev, void* host) { *dev = host; return kSuccess; }   // USM host memory: one address
-// pageable memory the GPU may read: SYCL's copy optimization (sycl_ext_oneapi_copy_optimize) maps it for copies
+// pageable memory the GPU may read: SYCL's copy optimization (sycl_ext_oneapi_copy_optimize) maps it for copies.
+// The ranges are kept: a copy from or to one may stay asynchronous, as from CUDA's page-locked memory.
+namespace {
+std::mutex& registered_mu() { static std::mutex m; return m; }
+std::map<uintptr_t, size_t>& registered() { static std::map<uintptr_t, size_t> r; return r; }
+}  // namespace
 Error host_register(void* p, size_t bytes, unsigned) {
-    return guarded([&] { sx::prepare_for_device_copy(p, bytes, default_queue()); });
+    return guarded([&] {
+        sx::prepare_for_device_copy(p, bytes, default_queue());
+        std::lock_guard<std::mutex> lk(registered_mu());
+        registered()[reinterpret_cast<uintptr_t>(p)] = bytes;
+    });
 }
 Error host_unregister(void* p) {
-    return guarded([&] { sx::release_from_device_copy(p, default_queue()); });
+    return guarded([&] {
+        sx::release_from_device_copy(p, default_queue());
+        std::lock_guard<std::mutex> lk(registered_mu());
+        registered().erase(reinterpret_cast<uintptr_t>(p));
+    });
 }
+
+namespace {
+// Plain (pageable) host memory: neither a USM allocation nor inside a host_register() range.  cudaMemcpyAsync
+// has read such a source (and written such a destination) by the time it returns; SYCL's queue::memcpy only
+// enqueues the copy, so the caller may free or reuse the host buffer first.  A freed std::vector's first bytes are
+// glibc's free-list pointers: Inkling 2's controller weights came out of upload()'s temporary with them, different
+// in every run.
+bool pageable(const void* p, sycl::queue& q) {
+    if (sycl::get_pointer_type(p, q.get_context()) != sycl::usm::alloc::unknown) return false;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    std::lock_guard<std::mutex> lk(registered_mu());
+    auto it = registered().upper_bound(a);
+    if (it == registered().begin()) return true;
+    --it;
+    return a - it->first >= it->second;
+}
+// a copy with a pageable side ends before the call returns, as CUDA's does; not while the queue is recorded
+void copy_done(sycl::event e, sycl::queue& q, const void* dst, const void* src) {
+    {
+        std::lock_guard<std::mutex> lk(capture_mu());
+        if (captures().count(&q)) return;
+    }
+    if (pageable(src, q) || pageable(dst, q)) e.wait_and_throw();
+}
+}  // namespace
 Error memset_device(void* p, int value, size_t bytes) {
     return guarded([&] { wait_all(); default_queue().memset(p, value, bytes).wait_and_throw(); });
 }
@@ -300,14 +378,17 @@ Error memcpy_sync(void* dst, const void* src, size_t bytes, CopyKind) {
 Error memcpy_async(void* dst, const void* src, size_t bytes, CopyKind, Stream s) {
     if (bytes == 0) return kSuccess;
     return guarded([&] {
-        q_of(s).memcpy(dst, src, bytes);
+        sycl::queue& q = q_of(s);
+        sycl::event e = q.memcpy(dst, src, bytes);
+        copy_done(e, q, dst, src);
     });
 }
 Error memcpy_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, CopyKind,
                       Stream s) {
     if (width == 0 || height == 0) return kSuccess;
     return guarded([&] {
-        q_of(s).ext_oneapi_memcpy2d(dst, dpitch, src, spitch, width, height);
+        sycl::queue& q = q_of(s);
+        copy_done(q.ext_oneapi_memcpy2d(dst, dpitch, src, spitch, width, height), q, dst, src);
     });
 }
 Error memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, Stream s) {
@@ -345,9 +426,32 @@ Error stream_query(Stream s) {
     if (e != kSuccess) return e;
     return empty ? kSuccess : kNotReady;
 }
+// CUDA's capture follows a fork: a stream that waits on an event recorded during a capture joins that capture, and the
+// capture's end needs it joined back (Inkling2::fork() / join() on its side stream).  Here the joining stream's work
+// goes on the captured queue itself (q_of()'s redirects) until the capture ends: after what was given before the
+// fork, as the event asks, and before the join.
 Error stream_wait_event(Stream s, Event e, unsigned) {
     if (!e || !e->recorded) return kSuccess;   // CUDA: waiting on a never-recorded event is a no-op
-    return guarded([&] { q_of(s).ext_oneapi_submit_barrier({e->ev}); });
+    return guarded([&] {
+        if (e->graph) {
+            sycl::queue* raw = s ? reinterpret_cast<sycl::queue*>(s) : &any_queue();
+            std::lock_guard<std::mutex> lk(capture_mu());
+            if (!captures().count(raw)) {
+                bool added = false;
+                {
+                    std::lock_guard<std::mutex> rl(redirect_mu());
+                    added = redirects().emplace(raw, e->graph->home).second;
+                }
+                if (added) {
+                    e->graph->joined.push_back(raw);
+                    g_redirects.fetch_add(1, std::memory_order_acq_rel);
+                }
+                return;   // the same in-order queue as the event's: nothing to wait for
+            }
+        }
+        sycl::queue& q = q_of(s);
+        q.ext_oneapi_submit_barrier({e->ev});
+    });
 }
 Error launch_host_func(Stream s, HostFn fn, void* arg) {
     return guarded([&] { q_of(s).submit([&](sycl::handler& h) { h.host_task([fn, arg] { fn(arg); }); }); });
@@ -359,13 +463,27 @@ Error event_create(Event* e, unsigned) {
     return kSuccess;
 }
 Error event_destroy(Event e) {
+    if (e) {
+        std::lock_guard<std::mutex> lk(capture_mu());
+        detach_event(e);
+    }
     delete e;
     return kSuccess;
 }
 Error event_record(Event e, Stream s) {
     if (!e) return fail(kErrorInvalidValue);
     return guarded([&] {
-        e->ev = q_of(s).ext_oneapi_submit_barrier();
+        sycl::queue& q = q_of(s);
+        {
+            std::lock_guard<std::mutex> lk(capture_mu());
+            auto it = captures().find(&q);
+            detach_event(e);
+            if (it != captures().end()) {
+                e->graph = it->second;
+                e->graph->events.insert(e);
+            }
+        }
+        e->ev = q.ext_oneapi_submit_barrier();
         e->recorded = true;
         e->host_time = std::chrono::steady_clock::now();
     });
@@ -399,6 +517,7 @@ Error begin_capture(Stream s) {
     if (const char* v = std::getenv("STRATA_SYCL_GRAPHS"); v && v[0] == '0') return fail(kErrorUnsupported);
     return guarded([&] {
         auto* g = new GraphImpl{sx::command_graph<sx::graph_state::modifiable>(q.get_context(), q.get_device())};
+        g->home = &q;
         g->g.begin_recording(q);
         std::lock_guard<std::mutex> lk(capture_mu());
         captures()[&q] = g;
@@ -413,6 +532,11 @@ Error end_capture(Stream s, Graph* out) {
         if (it == captures().end()) return fail(kErrorInvalidValue);
         g = it->second;
         captures().erase(it);
+        std::lock_guard<std::mutex> rl(redirect_mu());
+        for (sycl::queue* j : g->joined)
+            if (redirects().erase(j)) g_redirects.fetch_sub(1, std::memory_order_acq_rel);
+        g->joined.clear();
+        forget_events(g);
     }
     Error rc = guarded([&] {
         g->g.end_recording(q);
@@ -441,6 +565,16 @@ Error graph_launch(GraphExec x, Stream s) {
 }
 Error graph_upload(GraphExec, Stream) { return kSuccess; }
 Error graph_destroy(Graph g) {
+    if (g) {
+        std::lock_guard<std::mutex> lk(capture_mu());
+        forget_events(g);
+        for (auto it = captures().begin(); it != captures().end();)   // a graph destroyed while still captured
+            it = it->second == g ? captures().erase(it) : std::next(it);
+        std::lock_guard<std::mutex> rl(redirect_mu());
+        for (sycl::queue* j : g->joined)
+            if (redirects().erase(j)) g_redirects.fetch_sub(1, std::memory_order_acq_rel);
+        g->joined.clear();
+    }
     delete g;
     return kSuccess;
 }

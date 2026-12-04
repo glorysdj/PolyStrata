@@ -39,8 +39,8 @@ if(STRATA_POLY_SYCL_AOT)
 else()
   set(_poly_sycl_link -fsycl)
 endif()
-# the SPIR-V extensions of the Xe built-ins some kernels take (2D block loads, dpas with registers)
-list(APPEND _poly_sycl_link "SHELL:-Xspirv-translator -spirv-ext=+SPV_INTEL_2d_block_io,+SPV_INTEL_subgroup_matrix_multiply_accumulate")
+# the SPIR-V extensions of the Xe built-ins some kernels take (2D block loads, dpas with registers, dp4a)
+list(APPEND _poly_sycl_link "SHELL:-Xspirv-translator -spirv-ext=+SPV_INTEL_2d_block_io,+SPV_INTEL_subgroup_matrix_multiply_accumulate,+SPV_KHR_integer_dot_product")
 
 # strata::gpu on SYCL, and the CUDA runtime names over it; strata/gpu/runtime.hpp is the Metal port's backend-neutral
 # runtime interface, taken from metal/include as it is
@@ -52,10 +52,19 @@ target_compile_options(strata_poly_sycl_gpu PRIVATE ${_poly_sycl_flags})
 target_link_options(strata_poly_sycl_gpu PUBLIC ${_poly_sycl_link})
 
 # the kernels strata-poly calls
-set(_poly_kernels ${_poly_dir}/src/poly/basic.cpp ${_poly_dir}/src/poly/blas.cpp ${_poly_dir}/src/poly/mmvq.cpp)
+set(_poly_kernels ${_poly_dir}/src/poly/basic.cpp ${_poly_dir}/src/poly/blas.cpp ${_poly_dir}/src/poly/mmvq.cpp
+                  ${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/poly/inkling_attend.cpp
+                  ${_poly_dir}/src/poly/inkling_draft.cpp)
 add_library(strata_poly_sycl_kernels STATIC ${_poly_dir}/src/poly/host.cpp ${_poly_dir}/src/poly/unported.cpp ${_poly_kernels})
 target_include_directories(strata_poly_sycl_kernels PRIVATE ${STRATA_ROOT}/include ${_poly_src}/poly ${_poly_src})
 set_source_files_properties(${_poly_kernels} PROPERTIES COMPILE_OPTIONS "${_poly_sycl_flags}")
+# Inkling 2's kernels at -fp-model=precise: every operation as written, no reciprocal or approximate division and no
+# multiply-add fused across statements.  Under the default model the compiler chose differently in different kernels:
+# a fused kernel (ink_conv_mix(), ink_moe_conv_mix(), what a whole recorded pass runs) did not give the bits of the
+# kernels it replaces, and the qk clip's scale in ink_qkv() (a token) and ink_qkv_win() (a window of guesses) differed
+# wherever the clip took effect, so a window's checked tokens were not what one token at a time computed.
+set_source_files_properties(${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/poly/inkling_attend.cpp
+                            PROPERTIES COMPILE_OPTIONS "${_poly_sycl_flags};-fp-model=precise")
 target_link_libraries(strata_poly_sycl_kernels PUBLIC strata_poly_sycl_gpu)
 find_package(MKL CONFIG REQUIRED)   # oneMKL's SYCL BLAS: gemm_f32 and a prompt's attention (src/poly/blas.cpp)
 target_link_libraries(strata_poly_sycl_kernels PUBLIC MKL::MKL_SYCL::BLAS)
@@ -115,4 +124,26 @@ if(BUILD_TESTING)
   add_test(NAME poly_sycl_route_cache_bias COMMAND poly_sycl_route_cache_bias_test)
   set_tests_properties(poly_sycl_route_cache_bias PROPERTIES LABELS "sycl;gpu;poly" RESOURCE_LOCK sycl_gpu
                        SKIP_RETURN_CODE 77)
+  # the lifetimes of events and graphs in runtime.cpp (capture, fork and join, destruction), host code over poly_compat
+  add_executable(poly_sycl_graph_events_test ${_poly_dir}/poly_tests/graph_events_test.cpp)
+  target_include_directories(poly_sycl_graph_events_test PRIVATE ${STRATA_ROOT}/include ${_poly_src})
+  target_compile_options(poly_sycl_graph_events_test PRIVATE -Wno-unused-parameter)
+  target_link_libraries(poly_sycl_graph_events_test PRIVATE strata_poly_sycl_gpu)
+  add_test(NAME poly_sycl_graph_events COMMAND poly_sycl_graph_events_test)
+  set_tests_properties(poly_sycl_graph_events PROPERTIES LABELS "sycl;gpu;poly" RESOURCE_LOCK sycl_gpu SKIP_RETURN_CODE 77)
+  # Inkling 2's kernel tests from src/poly: host code only (CUDA runtime calls and the kernels' entry points), so they
+  # compile unchanged as C++ over poly_compat, as the engine does, against this port's kernels
+  foreach(t inkling2 inkling2_attend)
+    set_source_files_properties(${_poly_src}/poly/${t}_test.cu PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xc++")
+    add_executable(poly_sycl_${t}_test ${_poly_src}/poly/${t}_test.cu)
+    target_include_directories(poly_sycl_${t}_test PRIVATE ${STRATA_ROOT}/include ${_poly_src}/poly ${_poly_src})
+    # -fp-model=precise: the host references round every operation as written, as g++ and nvcc's host compiler do.
+    # At icpx's default model the convolutions' "CUDA-rounded references" (h_conv_f32()) came out with other bits.
+    target_compile_options(poly_sycl_${t}_test PRIVATE -Wno-unused-parameter -fp-model=precise)
+    target_link_libraries(poly_sycl_${t}_test PRIVATE strata_poly_sycl_kernels strata_poly_sycl_gpu strata_quant)
+  endforeach()
+  # As on CUDA, poly_sycl_inkling2_attend_test is run by hand; poly_sycl_inkling2_test has a label of its own,
+  # `ctest -L inkling`
+  add_test(NAME poly_sycl_inkling2 COMMAND poly_sycl_inkling2_test)
+  set_tests_properties(poly_sycl_inkling2 PROPERTIES LABELS "sycl;gpu;inkling" RESOURCE_LOCK sycl_gpu SKIP_RETURN_CODE 77)
 endif()

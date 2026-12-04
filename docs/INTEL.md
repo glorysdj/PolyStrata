@@ -345,7 +345,8 @@ and text requests after the pictures all answered, with no GPU fault in the kern
 `strata-poly` is PolyStrata's engine for the models it reads from their GGUF files. It runs on Intel GPUs through SYCL,
 built the way the Mac builds it on Metal: the shared host code in `engine/src/poly` compiles unchanged, and the GPU
 kernels it calls are SYCL code of their own in `engine/sycl/src/poly`. Only Qwen3.6-35B-A3B was checked, in Unsloth's
-UD-Q2_K_XL, UD-Q3_K_M and UD-Q4_K_M, and only on an Arc B390 (Panther Lake). `setup.sh` does not build it yet: build
+UD-Q2_K_XL, UD-Q3_K_M and UD-Q4_K_M, and Inkling 2 Mini ([below](#inkling-2-mini-on-strata-poly-experimental)), and
+only on an Arc B390 (Panther Lake). `setup.sh` does not build it yet: build
 and start it by hand as below. Another model stops with the name of the first kernel it needs that has no SYCL code yet
 (exit status 3).
 
@@ -435,6 +436,7 @@ the GPU, and the next engine started failed with DEVICE_LOST. In the two runs of
 | `STRATA_SYCL_GDN_CHUNK` | A prompt's delta-net layers run token by token instead of in chunks |
 | `STRATA_SYCL_GRAPHS` | No recorded launches (SYCL graphs) |
 | `STRATA_SYCL_EXIT_DRAIN` | A signal ends the process at once (see Stopping) |
+| `STRATA_INK_FLASH` | Inkling 2's prompt attention keeps its scores in memory instead of the fused kernel |
 
 `STRATA_SYCL_EXIT_SETTLE_MS` (1000) sets the extra wait after a signal, and `STRATA_SYCL_EXIT_WAIT_S` (10) the time
 after which the process ends anyway. `STRATA_UMA` and `STRATA_UMA_HEADROOM_GIB` work as in the [switch
@@ -442,6 +444,40 @@ reference](#switch-reference).
 
 **Not run.** Other models, other Intel GPUs (Battlemage cards, Lunar Lake, Alchemist), Windows, the
 `strata-sycl-dev` image and oneAPI 2026.1, and pictures.
+
+## Inkling 2 Mini on `strata-poly` (experimental)
+
+The four files setup offers for Inkling 2 Mini ([BACKENDS.md](BACKENDS.md#inkling-2-mini-one-card)): Unsloth's
+UD-Q4_K_XL, UD-Q3_K_XL and UD-Q2_K_XL, and ISTA-DASLab's GSQ-RCO IQ3_S, with or without the DFlash2 drafter
+(`Inkling-2-Mini-DFlash2-mix.safetensors`), on an Arc B390 with all experts in its memory. Build as for Qwen3.6
+above. Run it the same way, with the drafter in the engine's arguments:
+
+```sh
+python terminal/tools/strata_tokenizer.py --gguf Inkling-2-Mini-UD-Q2_K_XL.gguf --out ink-pack
+cat > ink.json <<'EOF'
+{"exe": "build-poly-sycl/strata-poly", "args": ["--model", "Inkling-2-Mini-UD-Q2_K_XL.gguf", "--max-context", "36864",
+ "--draft-model", "Inkling-2-Mini-DFlash2-mix.safetensors"],
+ "tokenizer": "ink-pack/tokenizer", "model_name": "inkling-2-mini", "backend": "sycl"}
+EOF
+python terminal/serve/server.py --engine strata --config ink.json --port 8080
+```
+
+With the drafter on, a greedy answer has the same tokens as without it.
+
+**Accuracy.** The engine's logits (`poly_logits_dump --format raw`) against llama.cpp b12887's on the CPU for the
+same tokens: a 4,096-token prompt, then 512 tokens of the same text fed in, 512 predictions each. The loss is the
+mean negative log-likelihood of those 512 tokens; lower is better.
+
+| File | Same top token as llama.cpp | Mean KL from llama.cpp | Loss, llama.cpp / this | Difference (SE, t) |
+| --- | --- | --- | --- | --- |
+| UD-Q4_K_XL | 498 of 512 | 0.0044 | 1.4302 / 1.4296 | −0.0006 (0.0054, −0.11) |
+| UD-Q3_K_XL | 497 of 512 | 0.0042 | 1.4434 / 1.4388 | −0.0045 (0.0044, −1.04) |
+| UD-Q2_K_XL | 492 of 512 | 0.0052 | 1.4835 / 1.4839 | +0.0003 (0.0048, +0.07) |
+| GSQ-RCO IQ3_S | 493 of 512 | 0.0054 | 1.4551 / 1.4536 | −0.0015 (0.0056, −0.27) |
+
+**Not on SYCL yet.** FP8 and q8_0 / q4_0 caches (`--kv`), the DSpark drafters, the image tower, and the fused
+`ink_ctrl_up_gate` (the engine takes separate launches there). `ctest -L inkling` runs Inkling 2's kernel test
+(`poly_sycl_inkling2_test`); the checks of what is not on SYCL yet are skipped, with the reason.
 
 ## The SYCL port (`sycl/`)
 
