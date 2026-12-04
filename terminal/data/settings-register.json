@@ -16593,13 +16593,20 @@
   {
    "name": "STRATA_IDS_GROUP",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
      "line": 6042,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 677,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],

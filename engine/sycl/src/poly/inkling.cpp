@@ -532,83 +532,103 @@ template <typename W> void ctrl_down(const CtrlDown& d, int n_embd, int rank, in
     });
 }
 
-// ink_ctrl_down_rows_kernel: ROWS (2..8) tokens a work-group, each down weight read once for them, each row's norm,
-// products and sums in ink_ctrl_down_kernel's order (the same bits)
-template <typename W, int ROWS> void ctrl_down_rows(const CtrlDown& d, int n_embd, int rank, int count, void* stream) {
-    // local: pa[8], pb[8], part[32], sia[8], sib[8]
-    with_local(stream, grid(count * rank, 1, 1, kDownThreads), 64, [=](sycl::nd_item<3> it, float* l) {
+// ink_ctrl_down_rows_kernel: ROWS (2..8) tokens and OPW outputs a work-group, each down weight read once for the rows
+// and each row read once for the outputs.  Each row's norm, products and sums are in ink_ctrl_down_kernel's order (the
+// same bits): the norm's squares by thread tid % 256 of either half of the group, two rows at a time, and the 32
+// sub-groups' sums of an output added in their order.
+template <typename W, int ROWS, int OPW> void ctrl_down_rows(const CtrlDown& d, int n_embd, int rank, int count, void* stream) {
+    constexpr int kParts = 2 * kDownThreads / WARP;   // 32
+    // local: pa[ROWS * 8], pb[ROWS * 8], part[OPW * ROWS * 32], sia[ROWS], sib[ROWS]
+    constexpr size_t kLocal = size_t(ROWS) * (16 + OPW * kParts + 2);
+    with_local(stream, grid(count * rank / OPW, 1, 1, kDownThreads), kLocal, [=](sycl::nd_item<3> it, float* l) {
         float* pa = l;
-        float* pb = l + 8;
-        float* part = l + 16;
-        float* sia = l + 48;
-        float* sib = l + 56;
+        float* pb = l + ROWS * 8;
+        float* part = l + ROWS * 16;
+        float* sia = part + OPW * ROWS * kParts;
+        float* sib = sia + ROWS;
         const int bx = (int) it.get_group(2), tid = (int) it.get_local_id(2);
-        const int j = bx / rank, o = bx % rank;
+        const int j = bx * OPW / rank, o0 = bx * OPW % rank;
         const float* cur_base = pick(d.cur, j);
         const float* msg_base = pick(d.msg, j);
-        const W* wr = static_cast<const W*>(pick(d.w, j)) + size_t(o) * 2 * n_embd;
-        float* y_base = pick(d.y, j);
-#pragma unroll
-        for (int r = 0; r < ROWS; ++r) {
-            if (tid < kCatThreads) {
-                const size_t roff = size_t(r) * n_embd;
-                float a, b;
-                cat_squares(cur_base + roff, msg_base + roff, n_embd, tid, a, b);
-                a = warp_sum(a);
-                b = warp_sum(b);
-                if ((tid & 31) == 0) pa[tid >> 5] = a, pb[tid >> 5] = b;
-            }
-            sync_block(it);
-            if (tid == 0) {
-                float sa = 0.0f, sb = 0.0f;
-                for (int k = 0; k < kCatThreads / WARP; ++k) sa += pa[k];
-                for (int k = 0; k < kCatThreads / WARP; ++k) sb += pb[k];
-                sia[r] = cat_scale(sa, n_embd);
-                sib[r] = cat_scale(sb, n_embd);
-            }
-            sync_block(it);
-        }
         const int n_in = 2 * n_embd;
-        float acc0[ROWS], acc1[ROWS];
+        const W* wr = static_cast<const W*>(pick(d.w, j)) + size_t(o0) * n_in;
+        float* y_base = pick(d.y, j);
+        const int lane = tid % kCatThreads;
+        for (int r = tid / kCatThreads; r < ROWS; r += kDownThreads / kCatThreads) {
+            const size_t roff = size_t(r) * n_embd;
+            float a, b;
+            cat_squares(cur_base + roff, msg_base + roff, n_embd, lane, a, b);
+            a = warp_sum(a);
+            b = warp_sum(b);
+            if ((lane & 31) == 0) pa[r * 8 + (lane >> 5)] = a, pb[r * 8 + (lane >> 5)] = b;
+        }
+        sync_block(it);
+        if (tid < ROWS) {
+            float sa = 0.0f, sb = 0.0f;
+            for (int k = 0; k < kCatThreads / WARP; ++k) sa += pa[tid * 8 + k];
+            for (int k = 0; k < kCatThreads / WARP; ++k) sb += pb[tid * 8 + k];
+            sia[tid] = cat_scale(sa, n_embd);
+            sib[tid] = cat_scale(sb, n_embd);
+        }
+        sync_block(it);
+        float ia[ROWS], ib[ROWS];
 #pragma unroll
-        for (int r = 0; r < ROWS; ++r) acc0[r] = 0.0f, acc1[r] = 0.0f;
-        for (int i = tid; i < n_in; i += 2 * kDownThreads) {
-            const float w0 = wval(wr, i);
+        for (int r = 0; r < ROWS; ++r) ia[r] = sia[r], ib[r] = sib[r];
+        float acc0[OPW][ROWS], acc1[OPW][ROWS];   // ink_ctrl_down_kernel's threads tid and tid + kDownThreads
+#pragma unroll
+        for (int u = 0; u < OPW; ++u)
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) acc0[u][r] = 0.0f, acc1[u][r] = 0.0f;
+        // thread tid's products at value i into acc[u][r]
+        const auto take = [&](int i, float (&acc)[OPW][ROWS]) {
+            float w[OPW];
+#pragma unroll
+            for (int u = 0; u < OPW; ++u) w[u] = wval(wr + size_t(u) * n_in, i);
             if (i < n_embd) {
 #pragma unroll
-                for (int r = 0; r < ROWS; ++r) acc0[r] += w0 * (cur_base[size_t(r) * n_embd + i] * sia[r]);
+                for (int r = 0; r < ROWS; ++r) {
+                    const float x = cur_base[size_t(r) * n_embd + i] * ia[r];
+#pragma unroll
+                    for (int u = 0; u < OPW; ++u) acc[u][r] += w[u] * x;
+                }
             } else {
                 const int im = i - n_embd;
 #pragma unroll
-                for (int r = 0; r < ROWS; ++r) acc0[r] += w0 * (msg_base[size_t(r) * n_embd + im] * sib[r]);
-            }
-            const int i1 = i + kDownThreads;
-            if (i1 < n_in) {
-                const float w1 = wval(wr, i1);
-                if (i1 < n_embd) {
+                for (int r = 0; r < ROWS; ++r) {
+                    const float x = msg_base[size_t(r) * n_embd + im] * ib[r];
 #pragma unroll
-                    for (int r = 0; r < ROWS; ++r) acc1[r] += w1 * (cur_base[size_t(r) * n_embd + i1] * sia[r]);
-                } else {
-                    const int im1 = i1 - n_embd;
-#pragma unroll
-                    for (int r = 0; r < ROWS; ++r) acc1[r] += w1 * (msg_base[size_t(r) * n_embd + im1] * sib[r]);
+                    for (int u = 0; u < OPW; ++u) acc[u][r] += w[u] * x;
                 }
             }
+        };
+        for (int i = tid; i < n_in; i += 2 * kDownThreads) {
+            take(i, acc0);
+            if (i + kDownThreads < n_in) take(i + kDownThreads, acc1);
         }
 #pragma unroll
-        for (int r = 0; r < ROWS; ++r) {
-            const float a0 = warp_sum(acc0[r]);
-            const float a1 = warp_sum(acc1[r]);
-            if ((tid & 31) == 0) part[tid >> 5] = a0, part[(tid >> 5) + kDownThreads / WARP] = a1;
-            sync_block(it);
-            if (tid == 0) {
-                float sum = 0.0f;
-                for (int k = 0; k < 2 * kDownThreads / WARP; ++k) sum += part[k];
-                y_base[size_t(r) * rank + o] = sum;
+        for (int u = 0; u < OPW; ++u)
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const float a0 = warp_sum(acc0[u][r]);
+                const float a1 = warp_sum(acc1[u][r]);
+                float* pr = part + (u * ROWS + r) * kParts;
+                if ((tid & 31) == 0) pr[tid >> 5] = a0, pr[(tid >> 5) + kDownThreads / WARP] = a1;
             }
-            sync_block(it);
+        sync_block(it);
+        if (tid < OPW * ROWS) {
+            const int u = tid / ROWS, r = tid % ROWS;
+            float sum = 0.0f;
+            for (int k = 0; k < kParts; ++k) sum += part[tid * kParts + k];
+            y_base[size_t(r) * rank + o0 + u] = sum;
         }
     });
+}
+
+// the outputs a work-group of ctrl_down_rows takes: 4 for a short window of three controllers, else 2 (PTL B390)
+template <typename W, int ROWS> void ctrl_down_rows(const CtrlDown& d, int n_embd, int rank, int count, void* stream) {
+    if (count >= 2 && ROWS <= 5 && rank % 4 == 0) ctrl_down_rows<W, ROWS, 4>(d, n_embd, rank, count, stream);
+    else if (rank % 2 == 0) ctrl_down_rows<W, ROWS, 2>(d, n_embd, rank, count, stream);
+    else ctrl_down_rows<W, ROWS, 1>(d, n_embd, rank, count, stream);
 }
 
 // STRATA_INK_FAST_CTRL=1 (opt-in, other bits): ink_ctrl_down_fast_kernel, one pass over cur and msg
@@ -671,7 +691,58 @@ struct Control3 {
 
 // ink_control3_gate_kernel: a sub-group value i of the three controllers: 6 products of rank values
 // (gemv_set_warp_kernel's), then the gates
+// control3_gate() for kGateRows tokens a sub-group, each weight read once for them: each token's products added in the
+// same order, so the same bits (a window of guesses read the 6 matrices again for every token otherwise)
+constexpr int kGateRows = 4;
+template <typename W> void control3_gate_rows(const Control3& c, int n, int rank, int rows, void* stream) {
+    plain(stream, grid((n + 7) / 8, (rows + kGateRows - 1) / kGateRows, 1, 256), [=](sycl::nd_item<3> it) {
+        const int tid = (int) it.get_local_id(2);
+        const int i = int(it.get_group(2)) * 8 + (tid >> 5), lane = tid & 31;
+        if (i >= n) return;   // a whole sub-group
+        const int t0 = int(it.get_group(1)) * kGateRows, nr = rows - t0 < kGateRows ? rows - t0 : kGateRows;
+        float g[3][kGateRows] = {}, f[3][kGateRows] = {};
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            if (j >= c.count) break;
+            const W* gr = static_cast<const W*>(c.gw[j]) + size_t(i) * rank;
+            const W* fr = static_cast<const W*>(c.fw[j]) + size_t(i) * rank;
+            const float* ch = c.ch[j] + size_t(t0) * rank;
+            float ga[kGateRows] = {}, fa[kGateRows] = {};
+            for (int k = lane; k < rank; k += 32) {
+                const float gw = wval(gr, k), fw = wval(fr, k);
+#pragma unroll
+                for (int t = 0; t < kGateRows; ++t)
+                    if (t < nr) {
+                        ga[t] += gw * ch[size_t(t) * rank + k];
+                        fa[t] += fw * ch[size_t(t) * rank + k];
+                    }
+            }
+#pragma unroll
+            for (int t = 0; t < kGateRows; ++t)
+                if (t < nr) {
+                    g[j][t] = 0.0f + warp_sum(ga[t]);
+                    f[j][t] = 0.0f + warp_sum(fa[t]);
+                }
+        }
+        if (lane != 0) return;
+#pragma unroll
+        for (int t = 0; t < kGateRows; ++t) {
+            if (t >= nr) break;
+            const size_t roff = size_t(t0 + t) * n;
+            float cv[3] = {0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int j = 0; j < 3; ++j)
+                if (j < c.count) cv[j] = c.cur[j][roff + i];
+#pragma unroll
+            for (int j = 0; j < 3; ++j)
+                if (j < c.count)
+                    c.out[j][roff + i] = cv[j] - sycl::tanh(f[j][t]) * cv[j] + sycl::tanh(g[j][t]) * c.msg[j][roff + i];
+        }
+    });
+}
+
 template <typename W> void control3_gate(const Control3& c, int n, int rank, int rows, void* stream) {
+    if (rows > 1) return control3_gate_rows<W>(c, n, rank, rows, stream);
     plain(stream, grid((n + 7) / 8, rows, 1, 256), [=](sycl::nd_item<3> it) {
         const int tid = (int) it.get_local_id(2);
         const int i = int(it.get_group(2)) * 8 + (tid >> 5), lane = tid & 31;

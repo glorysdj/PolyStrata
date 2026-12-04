@@ -14,9 +14,25 @@ namespace strata::gpu {
 sycl::queue& sycl_queue(void* stream);   // runtime.cpp: the stream's in-order queue (nullptr: the default one)
 }
 
+#ifdef __SYCL_DEVICE_ONLY__
+// SPV_KHR_integer_dot_product's signed 4x8-bit dot (the last argument 0 is PackedVectorFormat4x8Bit), which IGC emits
+// as Xe's dp4a; it does not for the byte unpack and multiply-add form (no dp4a in that kernel's ISA on an Arc B390)
+extern SYCL_EXTERNAL int __spirv_SDotKHR(int, int, int);
+#endif
+
 namespace strata::sycl_dev {
 
 constexpr int WARP = 32;
+
+// four signed bytes times four signed bytes, summed (CUDA's __dp4a(a, b, 0))
+inline int dot4(int a, int b) {
+#ifdef __SYCL_DEVICE_ONLY__
+    return __spirv_SDotKHR(a, b, 0);
+#else
+    return int(int8_t(a)) * int(int8_t(b)) + int(int8_t(a >> 8)) * int(int8_t(b >> 8)) +
+           int(int8_t(a >> 16)) * int(int8_t(b >> 16)) + int(int8_t(a >> 24)) * int(int8_t(b >> 24));
+#endif
+}
 #define STRATA_SG32 [[sycl::reqd_sub_group_size(32)]]
 
 // The kernels' queue.

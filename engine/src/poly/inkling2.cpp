@@ -2471,17 +2471,8 @@ bool Inkling2::project(const Block& B, const float* const* x, int n, bool quanti
         }
     }
 #endif
-    // On SYCL a token's go the window's way too: lin() alone quantizes its own input (mmvq.cpp, at icpx's default
-    // floating-point model), and a window's rows take what the norms' launch quantized (inkling.cpp, at
-    // -fp-model=precise), whose xi / d rounded a value at a half the other way now and then.  A token at a time then
-    // did not give a checked window token's bits, and drafting moved an answer's token (Arc B390, UD-Q2_K_XL and
-    // GSQ-RCO-IQ3_S, one of four 512-token requests each).  SYCL has no single launch of the five (native_mmvq_mixed()).
-#if defined(STRATA_GPU_SYCL)
-    constexpr bool kOneAsWindow = true;
-#else
-    constexpr bool kOneAsWindow = false;
-#endif
-    if (n > 1 || !kOneType || kOneAsWindow) {   // a window's: each input quantized once, in one launch, as lin() quantizes it
+    // a window's: each input quantized once, in one launch, as lin() quantizes it
+    const auto window_way = [&] {
         if (!quantized) kernels::native_quantize_q8_1_many(xs, qs, nx, n_embd_ * n, st_);
 #if defined(STRATA_GPU_METAL)
         gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
@@ -2508,7 +2499,8 @@ bool Inkling2::project(const Block& B, const float* const* x, int n, bool quanti
         }
 #endif
         return true;
-    }
+    };
+    if (n > 1 || !kOneType) return window_way();
 #if !defined(STRATA_GPU_METAL)
     // the five, then the sink's (input 0) and a full layer's taps (inputs 1 and 2) where they are to join
     const Dev* all[8] = {w[0], w[1], w[2], w[3], w[4]};
@@ -2550,7 +2542,41 @@ bool Inkling2::project(const Block& B, const float* const* x, int n, bool quanti
         return true;
     }
 #endif
+#if defined(STRATA_GPU_SYCL)
+    // On SYCL a token's go the window's way where no one launch takes them: lin() alone quantizes its own input
+    // (mmvq.cpp, at icpx's default floating-point model), and a window's rows take what the norms' launch quantized
+    // (inkling.cpp, at -fp-model=precise), whose xi / d rounded a value at a half the other way now and then.  A token
+    // at a time then did not give a checked window token's bits, and drafting moved an answer's token (Arc B390,
+    // UD-Q2_K_XL and GSQ-RCO-IQ3_S, one of four 512-token requests each).  Where all but one of the five take one
+    // launch (GSQ-RCO-IQ3_S's relative-position matrices are BF16), those four go in it and the fifth alone, as lin()
+    // gives it in a window's way too (at n = 1 lin_pair() pairs no quantized matrix with a float one).
+    if (mixed) {
+        kernels::NativeMmvqMany m{};
+        int types[5], rest = -1, c = 0;
+        for (int i = 0; i < 5; ++i) {
+            if (w[i]->type == kTypeF32 || w[i]->type == kTypeBF16 || w[i]->scale != 1.0f) {
+                if (rest >= 0) return window_way();
+                rest = i;
+                continue;
+            }
+            m.w[c] = w[i]->p;
+            m.x_q8_1[c] = qs[slot[from[i]]];
+            m.y[c] = y[i];
+            m.n_out[c] = w[i]->n_out;
+            types[c++] = (int) w[i]->type;
+        }
+        m.count = c;
+        if (rest >= 0 && kernels::native_mmvq_mixed_fits(types, m, n_embd_)) {
+            if (!quantized) kernels::native_quantize_q8_1_many(xs, qs, nx, n_embd_, st_);
+            kernels::native_mmvq_mixed(types, m, n_embd_, st_);
+            lin(*w[rest], x[from[rest]], y[rest], 1, qs[slot[from[rest]]]);
+            return true;
+        }
+    }
+    return window_way();
+#else
     return false;   // lin() quantizes its own (on Metal not reached: a window's block above takes every call)
+#endif
 }
 
 // The three controllers of a later pass's attention inputs for a few tokens, each step one launch for the three

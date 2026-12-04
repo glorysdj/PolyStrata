@@ -54,10 +54,7 @@ inline void quantize_one(const float* x, block_q8_1* y, int i) { quantize_value(
 // four, and the scales.  A sub-group of 32 takes 32 / LPB blocks of the row at a time, so a step reads 32 / LPB whole
 // blocks one after the other.  The integer formula of each format is llama.cpp's (ggml-cuda/vecdotq.cuh).
 
-inline int dp4(int a, int b) {   // four signed bytes times four signed bytes
-    return int(int8_t(a)) * int(int8_t(b)) + int(int8_t(a >> 8)) * int(int8_t(b >> 8)) +
-           int(int8_t(a >> 16)) * int(int8_t(b >> 16)) + int(int8_t(a >> 24)) * int(int8_t(b >> 24));
-}
+inline int dp4(int a, int b) { return dot4(a, b); }   // four signed bytes times four signed bytes
 inline int ld16x2(const uint8_t* p) {   // 4 bytes at a 2-byte aligned address
     const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
     return int(uint32_t(h[0]) | (uint32_t(h[1]) << 16));
@@ -591,9 +588,12 @@ inline void row_dot(const uint8_t* w, const block_q8_1* x, float* y, int n_in, i
     const int nb = n_in / F::QK, s = lane % F::LPB;
     const uint8_t* wr = w + size_t(row) * size_t(nb) * F::BYTES;
     float acc[MAX_COLS] = {};
-    for (int b = lane / F::LPB; b < nb; b += STEP)
+    for (int b = lane / F::LPB; b < nb; b += STEP) {
+        // the block's share decoded once for all the columns (each column's sum the bits of its own lane())
+        const auto wv = F::load(wr + size_t(b) * F::BYTES, s, tab);
         for (int j = 0; j < MAX_COLS; ++j)
-            if (j < cols) acc[j] += F::lane(wr + size_t(b) * F::BYTES, s, x + size_t(j) * x_col_blocks + size_t(b) * XB, tab);
+            if (j < cols) acc[j] += F::dot(wv, x + size_t(j) * x_col_blocks + size_t(b) * XB);
+    }
     for (int j = 0; j < MAX_COLS; ++j)
         if (j < cols) {
             const float sum = warp_sum(acc[j]);
@@ -625,11 +625,68 @@ template <int TYPE, class B> void run(Q qq, int groups_x, int groups_y, B body) 
 // across the sub-group most of the work otherwise.
 inline int rows_per_sg(int n_in) { return n_in <= 1024 ? 4 : 1; }
 
+// row_dot() on RPS rows r0.. at once, their loads one after the other: each row's sums are row_dot()'s (the same
+// blocks, lanes and order), so the bits are the same.
+template <int TYPE, int RPS>
+inline void rows_dot(const uint8_t* w, const block_q8_1* x, float* y, int n_in, int n_out, int cols, int r0,
+                     size_t x_col_blocks, const uint32_t* tab) {
+    using F = Fmt<TYPE>;
+    constexpr int STEP = WARP / F::LPB, XB = F::QK / 32;
+    const int lane = lane_id();
+    const int nb = n_in / F::QK, s = lane % F::LPB;
+    const size_t row_bytes = size_t(nb) * F::BYTES;
+    const uint8_t* wr = w + size_t(r0) * row_bytes;
+    float acc[RPS][MAX_COLS] = {};
+    for (int b = lane / F::LPB; b < nb; b += STEP) {
+        typename F::W wv[RPS];
+#pragma unroll
+        for (int r = 0; r < RPS; ++r) wv[r] = F::load(wr + size_t(r) * row_bytes + size_t(b) * F::BYTES, s, tab);
+#pragma unroll
+        for (int j = 0; j < MAX_COLS; ++j)
+            if (j < cols) {
+                const block_q8_1* xj = x + size_t(j) * x_col_blocks + size_t(b) * XB;
+#pragma unroll
+                for (int r = 0; r < RPS; ++r) acc[r][j] += F::dot(wv[r], xj);
+            }
+    }
+#pragma unroll
+    for (int r = 0; r < RPS; ++r)
+#pragma unroll
+        for (int j = 0; j < MAX_COLS; ++j)
+            if (j < cols) {
+                const float sum = warp_sum(acc[r][j]);
+                if (lane == 0) y[size_t(j) * n_out + r0 + r] = sum;
+            }
+}
+
+// Rows a sub-group of a product of rows longer than 1024 takes at once (rows_dot), 0 for rows_per_sg()'s loop.  On an
+// Arc B390 (Q8_0, Inkling 2 Mini's shapes): 2 rows for 1024 rows (2304 x 1024: 32.6 -> 27.5 us, 8 columns 43.5 ->
+// 31.6), 4 for 6 columns or more of 2048 rows or more (2304 x 3072, 8 columns: 95.8 -> 85.2 us), else 1.
+inline int dense_rows(int n_in, int n_out, int cols) {
+    if (n_in <= 1024) return 0;
+    if (n_out > 512 && n_out <= 1024 && n_out % 2 == 0) return 2;
+    if (n_out >= 2048 && cols >= 6 && n_out % 4 == 0) return 4;
+    return 1;
+}
+
 template <int TYPE> void launch(const void* w, const void* x, float* y, int n_in, int n_out, int cols, void* stream) {
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* xb = static_cast<const block_q8_1*>(x);
     const size_t xcb = size_t(n_in / 32);
     Q qq = q(stream);
+    if (const int dr = dense_rows(n_in, n_out, cols)) {
+        auto go = [&](auto rc) {
+            constexpr int RPS = decltype(rc)::value, per_wg = ROWS * RPS;
+            run<TYPE>(qq, (n_out + per_wg - 1) / per_wg, 1, [=](const sycl::nd_item<3>& it, const uint32_t* tab) {
+                const int r0 = (int(it.get_group(2)) * ROWS + int(it.get_local_id(1))) * RPS;
+                if (r0 < n_out) rows_dot<TYPE, RPS>(wb, xb, y, n_in, n_out, cols, r0, xcb, tab);
+            });
+        };
+        if (dr == 4) go(std::integral_constant<int, 4>{});
+        else if (dr == 2) go(std::integral_constant<int, 2>{});
+        else go(std::integral_constant<int, 1>{});
+        return;
+    }
     const int rps = rows_per_sg(n_in), per_wg = ROWS * rps;
     run<TYPE>(qq, (n_out + per_wg - 1) / per_wg, 1, [=](const sycl::nd_item<3>& it, const uint32_t* tab) {
         const int r0 = (int(it.get_group(2)) * ROWS + int(it.get_local_id(1))) * rps;
@@ -648,7 +705,24 @@ struct Mats {
     float* y;
     size_t y_stride;
 };
+// Rows a sub-group of a token's expert takes at once (rows_dot, the bits of row_dot()): 2 for the 2-bit and 1-bit
+// i-quants, whose rows are few bytes a lane.  On an Arc B390, 8 experts of 2304 x 2304 out of 6 GB: IQ2_XXS 130.1 ->
+// 120.2 us, IQ2_S 140.9 -> 137.3; 4 rows or more, and other formats, were no faster.
+template <int TYPE> constexpr int kIdsRows = TYPE == 16 || TYPE == 19 || TYPE == 22 ? 2 : 1;
 template <int TYPE> void launch_ids(const Mats& m, int count, int n_in, int n_out, void* stream) {
+    if constexpr (kIdsRows<TYPE> > 1) {
+        constexpr int RPS = kIdsRows<TYPE>, per_wg = ROWS * RPS;
+        if (n_in > 1024 && n_out % RPS == 0) {
+            run<TYPE>(q(stream), (n_out + per_wg - 1) / per_wg, count, [=](const sycl::nd_item<3>& it, const uint32_t* tab) {
+                const int r0 = (int(it.get_group(2)) * ROWS + int(it.get_local_id(1))) * RPS;
+                const int j = (int) it.get_group(1);
+                const auto* w = static_cast<const uint8_t*>(m.table[m.ids[j]]) + m.offset;
+                const auto* x = reinterpret_cast<const block_q8_1*>(m.x + size_t(j / m.x_every) * m.x_stride);
+                if (r0 < n_out) rows_dot<TYPE, RPS>(w, x, m.y + size_t(j) * m.y_stride, n_in, n_out, 1, r0, 0, tab);
+            });
+            return;
+        }
+    }
     const int rps = rows_per_sg(n_in), per_wg = ROWS * rps;
     run<TYPE>(q(stream), (n_out + per_wg - 1) / per_wg, count, [=](const sycl::nd_item<3>& it, const uint32_t* tab) {
         const int r0 = (int(it.get_group(2)) * ROWS + int(it.get_local_id(1))) * rps;
@@ -657,6 +731,169 @@ template <int TYPE> void launch_ids(const Mats& m, int count, int n_in, int n_ou
         const auto* x = reinterpret_cast<const block_q8_1*>(m.x + size_t(j / m.x_every) * m.x_stride);
         for (int row = r0; row < r0 + rps && row < n_out; ++row)
             row_dot<TYPE>(w, x, m.y + size_t(j) * m.y_stride, n_in, n_out, 1, row, 0, tab);
+    });
+}
+// A verify window's (row, expert) pairs grouped by expert, as CUDA's IdsGroups (MmvqIds::group_buf): group g is
+// expert[g] for the n[g] <= 8 pairs slot[g][..], in the order they come in ids.
+struct IdsGroups {
+    int32_t count;
+    int32_t expert[64];
+    uint8_t n[64];
+    uint8_t slot[64][8];
+};
+static_assert(sizeof(IdsGroups) <= kMmvqIdsGroupBytes, "IdsGroups fits kMmvqIdsGroupBytes");
+
+bool ids_group_on() {   // STRATA_IDS_GROUP=0: each pair on its own, the expert read again for every row that picks it
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_IDS_GROUP");
+        return !(v && *v && v[0] == '0');
+    }();
+    return on;
+}
+
+// One work-group of 64: a pair leads a group when it is the first, ninth, .. pair of its expert so far.
+void ids_group(const int32_t* ids, int count, IdsGroups* out, Q qq) {
+    qq.submit([&](sycl::handler& h) {
+        sycl::local_accessor<int32_t, 1> lse(sycl::range<1>(64), h);
+        sycl::local_accessor<uint8_t, 1> llead(sycl::range<1>(64), h), lgrp(sycl::range<1>(64), h);
+        h.parallel_for(sycl::nd_range<1>(64, 64), [=](sycl::nd_item<1> it) {
+            int32_t* se = lse.get_multi_ptr<sycl::access::decorated::no>().get();
+            uint8_t* lead_of = llead.get_multi_ptr<sycl::access::decorated::no>().get();
+            uint8_t* s_grp = lgrp.get_multi_ptr<sycl::access::decorated::no>().get();
+            const int tid = (int) it.get_local_id(0);
+            se[tid] = tid < count ? ids[tid] : -1;
+            sycl::group_barrier(it.get_group());
+            int prev = 0, lead = tid;
+            const int32_t e = se[tid];
+            if (tid < count)
+                for (int k = 0; k < tid; ++k)
+                    if (se[k] == e) {
+                        if ((prev & 7) == 0) lead = k;
+                        ++prev;
+                    }
+            const bool is_lead = tid < count && (prev & 7) == 0;
+            if (is_lead) lead = tid;
+            lead_of[tid] = is_lead ? 1 : 0;
+            sycl::group_barrier(it.get_group());
+            if (is_lead) {
+                int g = 0;
+                for (int k = 0; k < tid; ++k) g += lead_of[k];
+                s_grp[tid] = (uint8_t) g;
+                int n_g = 1;
+                for (int k = tid + 1; k < count && n_g < 8; ++k)
+                    if (se[k] == e) ++n_g;
+                out->expert[g] = e;
+                out->n[g] = (uint8_t) n_g;
+            }
+            if (tid == 63) {
+                int c = 0;
+                for (int k = 0; k < 64; ++k) c += lead_of[k];
+                out->count = c;
+            }
+            sycl::group_barrier(it.get_group());
+            if (tid < count) out->slot[s_grp[lead]][prev & 7] = (uint8_t) tid;
+        });
+    });
+}
+
+// A group's N pairs (N a constant: no masks, no unused sums) on RPS rows r0.. at once, their loads one after the
+// other, so that a sub-group has more of the expert's bytes in flight.  Each row's sum is row_dot()'s (the same blocks,
+// lanes and order).
+constexpr int kGroupRows = 4;
+template <int TYPE, int N, int RPS>
+inline void group_rows(const Mats& m, const IdsGroups* grp, int g, int n_in, int r0, const uint32_t* tab) {
+    using F = Fmt<TYPE>;
+    constexpr int STEP = WARP / F::LPB, XB = F::QK / 32;
+    const block_q8_1* xs[N];
+    float* ys[N];
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        const int j = grp->slot[g][k];
+        xs[k] = reinterpret_cast<const block_q8_1*>(m.x + size_t(j / m.x_every) * m.x_stride);
+        ys[k] = m.y + size_t(j) * m.y_stride;
+    }
+    const int lane = lane_id(), nb = n_in / F::QK, s = lane % F::LPB;
+    const size_t row_bytes = size_t(nb) * F::BYTES;
+    const uint8_t* wr = static_cast<const uint8_t*>(m.table[grp->expert[g]]) + m.offset + size_t(r0) * row_bytes;
+    float acc[RPS][N] = {};
+    for (int b = lane / F::LPB; b < nb; b += STEP) {
+        typename F::W wv[RPS];
+#pragma unroll
+        for (int r = 0; r < RPS; ++r) wv[r] = F::load(wr + size_t(r) * row_bytes + size_t(b) * F::BYTES, s, tab);
+#pragma unroll
+        for (int k = 0; k < N; ++k) {
+            const block_q8_1* xb = xs[k] + size_t(b) * XB;
+#pragma unroll
+            for (int r = 0; r < RPS; ++r) acc[r][k] += F::dot(wv[r], xb);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPS; ++r)
+#pragma unroll
+        for (int k = 0; k < N; ++k) {
+            const float sum = warp_sum(acc[r][k]);
+            if (lane == 0) ys[k][r0 + r] = sum;
+        }
+}
+
+// launch_ids() with an expert's rows read once for the pairs of its group: each pair's sum is what row_dot() gives it
+// alone (the same blocks, lanes and order), so the bits are the same.  kGroupRows rows a sub-group where they divide
+// n_out (on an Arc B390, 737 -> 637 us for Inkling 2 Mini's NVFP4 gate_up of 23 groups, 476 -> 317 us for its down).
+template <int TYPE> void launch_ids_grouped(const Mats& m, const IdsGroups* grp, int count, int n_in, int n_out, void* stream) {
+    if (n_out % kGroupRows == 0) {
+        constexpr int per_wg = ROWS * kGroupRows;
+        run<TYPE>(q(stream), (n_out + per_wg - 1) / per_wg, count, [=](const sycl::nd_item<3>& it, const uint32_t* tab) {
+            const int g = (int) it.get_group(1);
+            if (g >= grp->count) return;
+            const int r0 = (int(it.get_group(2)) * ROWS + int(it.get_local_id(1))) * kGroupRows;
+            if (r0 >= n_out) return;
+            switch (grp->n[g]) {
+                case 1: group_rows<TYPE, 1, kGroupRows>(m, grp, g, n_in, r0, tab); break;
+                case 2: group_rows<TYPE, 2, kGroupRows>(m, grp, g, n_in, r0, tab); break;
+                case 3: group_rows<TYPE, 3, kGroupRows>(m, grp, g, n_in, r0, tab); break;
+                case 4: group_rows<TYPE, 4, kGroupRows>(m, grp, g, n_in, r0, tab); break;
+                case 5: group_rows<TYPE, 5, kGroupRows>(m, grp, g, n_in, r0, tab); break;
+                case 6: group_rows<TYPE, 6, kGroupRows>(m, grp, g, n_in, r0, tab); break;
+                case 7: group_rows<TYPE, 7, kGroupRows>(m, grp, g, n_in, r0, tab); break;
+                default: group_rows<TYPE, 8, kGroupRows>(m, grp, g, n_in, r0, tab); break;
+            }
+        });
+        return;
+    }
+    const int rps = rows_per_sg(n_in), per_wg = ROWS * rps;
+    run<TYPE>(q(stream), (n_out + per_wg - 1) / per_wg, count, [=](const sycl::nd_item<3>& it, const uint32_t* tab) {
+        const int g = (int) it.get_group(1);
+        if (g >= grp->count) return;
+        using F = Fmt<TYPE>;
+        constexpr int STEP = WARP / F::LPB, XB = F::QK / 32;
+        const int n = grp->n[g];
+        const block_q8_1* xs[8];
+        float* ys[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int j = grp->slot[g][k < n ? k : 0];
+            xs[k] = reinterpret_cast<const block_q8_1*>(m.x + size_t(j / m.x_every) * m.x_stride);
+            ys[k] = m.y + size_t(j) * m.y_stride;
+        }
+        const auto* w = static_cast<const uint8_t*>(m.table[grp->expert[g]]) + m.offset;
+        const int lane = lane_id(), nb = n_in / F::QK, s = lane % F::LPB;
+        const int r0 = (int(it.get_group(2)) * ROWS + int(it.get_local_id(1))) * rps;
+        for (int row = r0; row < r0 + rps && row < n_out; ++row) {
+            const uint8_t* wr = w + size_t(row) * size_t(nb) * F::BYTES;
+            float acc[8] = {};
+            for (int b = lane / F::LPB; b < nb; b += STEP) {
+                const auto wv = F::load(wr + size_t(b) * F::BYTES, s, tab);
+#pragma unroll
+                for (int k = 0; k < 8; ++k)
+                    if (k < n) acc[k] += F::dot(wv, xs[k] + size_t(b) * XB);
+            }
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                if (k < n) {
+                    const float sum = warp_sum(acc[k]);
+                    if (lane == 0) ys[k][row] = sum;
+                }
+        }
     });
 }
 struct SlotMats {
@@ -828,10 +1065,12 @@ bool native_mmvq_ids_supported(int ggml_type) {
     return on && block_elems(ggml_type) != 0;
 }
 
-// CUDA's table of the distinct experts of a verify window's rows (MmvqIds::group_buf), which its native_mmvq_ids() reads
-// to take an expert's weights once for the rows that share it. native_mmvq_ids() here reads each (row, expert) pair on
-// its own and never reads the table, so there is nothing to fill.
-void native_mmvq_ids_group(const int32_t*, int, void*, void*) {}
+// The distinct experts of a verify window's rows (MmvqIds::group_buf), for native_mmvq_ids() to read an expert's
+// weights once for the rows that share it
+void native_mmvq_ids_group(const int32_t* ids, int count, void* group_buf, void* stream) {
+    if (!group_buf || count < 2 || count > 64 || !ids_group_on()) return;
+    ids_group(ids, count, static_cast<IdsGroups*>(group_buf), q(stream));
+}
 
 bool native_mmvq_ids(int ggml_type, const MmvqIds& ids, int count, int n_in, int n_out, void* stream) {
     if (!block_elems(ggml_type)) return false;
@@ -839,6 +1078,12 @@ bool native_mmvq_ids(int ggml_type, const MmvqIds& ids, int count, int n_in, int
     if (count < 1 || count > 65535 || ids.x_every < 1) throw std::invalid_argument("native_mmvq_ids shape");
     const Mats m{ids.table, ids.ids, ids.offset, static_cast<const uint8_t*>(ids.x), ids.x_stride, ids.x_every, ids.y,
                  ids.y_stride};
+    if (ids.group_buf && count >= 2 && count <= 64 && ids_group_on()) {
+        auto* grp = static_cast<IdsGroups*>(ids.group_buf);
+        if (!ids.group_ready) ids_group(ids.ids, count, grp, q(stream));
+        by_type(ggml_type, [&](auto t) { launch_ids_grouped<t()>(m, grp, count, n_in, n_out, stream); });
+        return true;
+    }
     by_type(ggml_type, [&](auto t) { launch_ids<t()>(m, count, n_in, n_out, stream); });
     return true;
 }
@@ -865,9 +1110,76 @@ void gemm_iq_i8_allow(int, bool) {}
 // The same kernels either way on SYCL: the wide CUDA layout is a CUDA scheduling choice.
 bool native_mmvq_slots_wide() { return false; }
 
-// Single-launch fusions of CUDA: not here yet; the callers then launch one by one.
-bool native_mmvq_many_fits(int, const NativeMmvqMany&, int) { return false; }
-bool native_mmvq_mixed_fits(const int*, const NativeMmvqMany&, int) { return false; }
+// A token's several products in one launch (Inkling 2's Q, K, V, relative positions' and gate's on the inputs its
+// norms quantized): a work-group's rows are one matrix's, and each row is rows_dot<T, 1>()'s, the sums launch<T>() gives
+// it alone (the same blocks, lanes and order whatever rows a sub-group takes), so the same bits.  One launch leaves the
+// card one tail for the five, not five: on an Arc B390, a layer of Inkling 2 Mini's five (2304 inputs; 3072, 1024, 1024,
+// 384 and 3072 rows) 217 -> 196 us in Q8_0, 181 -> 154 in Q6_K, 131 -> 107 in Q4_K.  The formats without a table in
+// local memory, up to the five (the sink's and the taps' products, where they would join, go through lin() in a window).
+namespace {
+constexpr int kManyMost = 5;
+bool many_type(int t) { return t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14; }
+bool many_fit(const int* types, bool one_type, const NativeMmvqMany& m, int n_in) {
+    if (m.count < 1 || m.count > kManyMost || n_in <= 1024 || n_in % 256 != 0) return false;
+    for (int i = 0; i < m.count; ++i)
+        if (!many_type(types[one_type ? 0 : i]) || m.n_out[i] < 1 || !m.w[i] || !m.x_q8_1[i] || !m.y[i]) return false;
+    return true;
+}
+struct ManyArgs {
+    const uint8_t* w[kManyMost];
+    const block_q8_1* x[kManyMost];
+    float* y[kManyMost];
+    int n_out[kManyMost], type[kManyMost], wg0[kManyMost + 1], count;
+};
+template <int TYPE>
+inline void many_row(const ManyArgs& a, int k, int n_in, int r0) {
+    rows_dot<TYPE, 1>(a.w[k], a.x[k], a.y[k], n_in, a.n_out[k], 1, r0, size_t(n_in / 32), nullptr);
+}
+void many_launch(const int* types, bool one_type, const NativeMmvqMany& m, int n_in, void* stream) {
+    ManyArgs a{};
+    a.count = m.count;
+    for (int i = 0; i < m.count; ++i) {
+        a.w[i] = static_cast<const uint8_t*>(m.w[i]);
+        a.x[i] = static_cast<const block_q8_1*>(m.x_q8_1[i]);
+        a.y[i] = m.y[i];
+        a.n_out[i] = m.n_out[i];
+        a.type[i] = types[one_type ? 0 : i];
+        check(a.type[i], n_in, a.n_out[i]);
+        a.wg0[i + 1] = a.wg0[i] + (a.n_out[i] + ROWS - 1) / ROWS;
+    }
+    q(stream).parallel_for(grid(a.wg0[a.count], 1, 1, WARP, ROWS), [=](sycl::nd_item<3> it) STRATA_SG32 {
+        const int g = int(it.get_group(2));
+        int k = 0;
+        while (k + 1 < a.count && g >= a.wg0[k + 1]) ++k;
+        const int r0 = (g - a.wg0[k]) * ROWS + int(it.get_local_id(1));
+        if (r0 >= a.n_out[k]) return;
+        switch (a.type[k]) {
+            case 8: many_row<8>(a, k, n_in, r0); break;
+            case 10: many_row<10>(a, k, n_in, r0); break;
+            case 11: many_row<11>(a, k, n_in, r0); break;
+            case 12: many_row<12>(a, k, n_in, r0); break;
+            case 13: many_row<13>(a, k, n_in, r0); break;
+            default: many_row<14>(a, k, n_in, r0); break;
+        }
+    });
+}
+}  // namespace
+
+bool native_mmvq_many_fits(int ggml_type, const NativeMmvqMany& m, int n_in) {
+    return many_fit(&ggml_type, true, m, n_in);
+}
+void native_mmvq_many(int ggml_type, const NativeMmvqMany& m, int n_in, void* stream) {
+    if (!native_mmvq_many_fits(ggml_type, m, n_in)) throw std::invalid_argument("native_mmvq_many shape");
+    many_launch(&ggml_type, true, m, n_in, stream);
+}
+bool native_mmvq_mixed_fits(const int* types, const NativeMmvqMany& m, int n_in) {
+    return many_fit(types, false, m, n_in);
+}
+bool native_mmvq_mixed(const int* types, const NativeMmvqMany& m, int n_in, void* stream) {
+    if (!native_mmvq_mixed_fits(types, m, n_in)) return false;
+    many_launch(types, false, m, n_in, stream);
+    return true;
+}
 bool native_mmvq_pair(int, const void*, const void*, const void*, float*, float*, int, int, int, void*, int) {
     return false;
 }
@@ -1662,6 +1974,172 @@ template <> struct Raw<40> {
         *reinterpret_cast<sycl::vec<sycl::half, 16>*>(col + 16 * (s % 2)) = o;
     }
 };
+// The formats the generic Raw below took a value at a time (Inkling 2 Mini's Q2 / Q3 / IQ3_S files' experts): a
+// piece's bytes read once and its scale made once, then deq<TYPE>'s operations on the same numbers, so the same halves.
+// Piece s is values 16 (s % 2) .. 16 (s % 2) + 15 of 32-value chunk s / 2, at the column's 16 (s % 2), as there.
+#ifndef MV_RAW_GENERIC
+template <> struct Raw<20> {   // IQ4_NL: 18-byte blocks, 2-byte aligned; piece 0 the low codes, piece 1 the high ones
+    uint32_t q[4];
+    float d;
+    static Raw load(const uint8_t* bp, int) {
+        Raw r;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) r.q[i] = uint32_t(strata::kernels::ld16x2(bp + 2 + 4 * i));
+        r.d = (float) *reinterpret_cast<const sycl::half*>(bp);
+        return r;
+    }
+    void put(int s, const uint32_t* tab, sycl::half* col) const {
+        sycl::vec<sycl::half, 16> o;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int lo, hi;
+            strata::kernels::iq4_bytes(q[i], tab, lo, hi);
+            const uint32_t v = uint32_t(s % 2 ? hi : lo);
+#pragma unroll
+            for (int b = 0; b < 4; ++b) o[4 * i + b] = sycl::half(d * float(int8_t(v >> (8 * b))));
+        }
+        *reinterpret_cast<sycl::vec<sycl::half, 16>*>(col + 16 * (s % 2)) = o;
+    }
+};
+template <> struct Raw<39> {   // MXFP4: 17-byte blocks, any alignment: the code bytes one at a time
+    uint8_t q[16];
+    float d;
+    static Raw load(const uint8_t* bp, int) {
+        Raw r;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) r.q[i] = bp[1 + i];
+        r.d = strata::kernels::e8m0_half(bp[0]);
+        return r;
+    }
+    void put(int s, const uint32_t*, sycl::half* col) const {
+        sycl::vec<sycl::half, 16> o;
+#pragma unroll
+        for (int l = 0; l < 16; ++l)
+            o[l] = sycl::half(float(strata::kernels::fp4_value(s % 2 ? q[l] >> 4 : q[l] & 0xF)) * d);
+        *reinterpret_cast<sycl::vec<sycl::half, 16>*>(col + 16 * (s % 2)) = o;
+    }
+};
+template <> struct Raw<42> {   // Q2_0: 18-byte blocks of 64; a piece's 16 codes are 4 bytes
+    uint32_t c;
+    float d;
+    static Raw load(const uint8_t* bp, int s) {
+        return {uint32_t(strata::kernels::ld16x2(bp + 2 + 4 * s)), (float) *reinterpret_cast<const sycl::half*>(bp)};
+    }
+    void put(int s, const uint32_t*, sycl::half* col) const {
+        sycl::vec<sycl::half, 16> o;
+#pragma unroll
+        for (int l = 0; l < 16; ++l) o[l] = sycl::half(d * float(int((c >> (2 * l)) & 3) - 1));
+        *reinterpret_cast<sycl::vec<sycl::half, 16>*>(col + 16 * (s % 2)) = o;
+    }
+};
+template <> struct Raw<16> {   // IQ2_XXS: chunk j's 8 bytes, the four grid indices and the signs and scale word
+    uint32_t g4, aux;
+    float d;
+    static Raw load(const uint8_t* bp, int s) {
+        const uint8_t* q = bp + 2 + 8 * (s / 2);
+        return {uint32_t(strata::kernels::ld16x2(q)), uint32_t(strata::kernels::ld16x2(q + 4)),
+                (float) *reinterpret_cast<const sycl::half*>(bp)};
+    }
+    void put(int s, const uint32_t*, sycl::half* col) const {
+        const float db = d * (0.5f + (float) (aux >> 28)) * 0.25f;
+        sycl::vec<sycl::half, 16> o;
+#pragma unroll
+        for (int gg = 0; gg < 2; ++gg) {
+            const int g = 2 * (s % 2) + gg;
+            const uint64_t grid = iq2xxs_grid[(g4 >> (8 * g)) & 0xFF];
+            const int signs = strata::kernels::ksigns(int((aux >> (7 * g)) & 127));
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int v = int((grid >> (8 * k)) & 0xFF);
+                o[8 * gg + k] = sycl::half(db * float((signs >> k) & 1 ? -v : v));
+            }
+        }
+        *reinterpret_cast<sycl::vec<sycl::half, 16>*>(col + 16 * (s % 2)) = o;
+    }
+};
+template <> struct Raw<22> {   // IQ2_S: chunk j's four grid bytes and four sign bytes, its qh byte and scale byte
+    uint32_t g4, s4, qh, sc;
+    float d;
+    static Raw load(const uint8_t* bp, int s) {
+        const block_iq2_s& b = *reinterpret_cast<const block_iq2_s*>(bp);
+        const int j = s / 2;
+        return {uint32_t(strata::kernels::ld16x2(b.qs + 4 * j)), uint32_t(strata::kernels::ld16x2(b.qs + 32 + 4 * j)),
+                b.qh[j], b.scales[j], (float) b.d};
+    }
+    void put(int s, const uint32_t*, sycl::half* col) const {
+        const int hl = s % 2;
+        const float db = d * (0.5f + float((sc >> (4 * hl)) & 0xF)) * 0.25f;
+        sycl::vec<sycl::half, 16> o;
+#pragma unroll
+        for (int gg = 0; gg < 2; ++gg) {
+            const int g = 2 * hl + gg;
+            const uint64_t grid = iq2s_grid[((g4 >> (8 * g)) & 0xFF) | ((qh << (8 - 2 * g)) & 0x300)];
+            const int signs = int((s4 >> (8 * g)) & 0xFF);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int v = int((grid >> (8 * k)) & 0xFF);
+                o[8 * gg + k] = sycl::half(db * float((signs >> k) & 1 ? -v : v));
+            }
+        }
+        *reinterpret_cast<sycl::vec<sycl::half, 16>*>(col + 16 * hl) = o;
+    }
+};
+template <> struct Raw<21> {   // IQ3_S: the piece's four grid bytes, its two sign bytes, chunk j's qh byte and scale
+    uint32_t g4, sg, qh;
+    float db;
+    static Raw load(const uint8_t* bp, int s) {
+        const block_iq3_s& b = *reinterpret_cast<const block_iq3_s*>(bp);
+        const int j = s / 2, hl = s % 2;
+        const float db = (float) b.d * float(1 + 2 * ((b.scales[j / 2] >> (4 * (j % 2))) & 0xF));
+        return {uint32_t(strata::kernels::ld16x2(b.qs + 8 * j + 4 * hl)),
+                uint32_t(*reinterpret_cast<const uint16_t*>(b.signs + 4 * j + 2 * hl)), b.qh[j], db};
+    }
+    void put(int s, const uint32_t*, sycl::half* col) const {
+        const int hl = s % 2;
+        sycl::vec<sycl::half, 16> o;
+#pragma unroll
+        for (int gg = 0; gg < 2; ++gg) {
+            const int g = 2 * hl + gg, signs = int((sg >> (8 * gg)) & 0xFF);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t e = iq3s_grid[((g4 >> (8 * (2 * gg + h))) & 0xFF) | ((qh << (8 - 2 * g - h)) & 0x100)];
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const int k = 4 * h + kk, v = int((e >> (8 * kk)) & 0xFF);
+                    o[8 * gg + k] = sycl::half(db * float((signs >> k) & 1 ? -v : v));
+                }
+            }
+        }
+        *reinterpret_cast<sycl::vec<sycl::half, 16>*>(col + 16 * hl) = o;
+    }
+};
+template <> struct Raw<19> {   // IQ1_S: the piece's two grid bytes and chunk j's qh word
+    uint32_t g2, qh;
+    float d;
+    static Raw load(const uint8_t* bp, int s) {
+        const block_iq1_s& b = *reinterpret_cast<const block_iq1_s*>(bp);
+        const int j = s / 2, hl = s % 2;
+        return {uint32_t(*reinterpret_cast<const uint16_t*>(b.qs + 4 * j + 2 * hl)), uint32_t(b.qh[j]), (float) b.d};
+    }
+    void put(int s, const uint32_t*, sycl::half* col) const {
+        const int hl = s % 2;
+        const float dl = d * float(2 * ((qh >> 12) & 7) + 1);
+        const float delta = qh & 0x8000 ? -IQ1S_DELTA : IQ1S_DELTA;
+        sycl::vec<sycl::half, 16> o;
+#pragma unroll
+        for (int gg = 0; gg < 2; ++gg) {
+            const int g = 2 * hl + gg;
+            const uint32_t e = iq1s_grid_gpu[((g2 >> (8 * gg)) & 0xFF) | (((qh >> (3 * g)) & 7) << 8)];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int v = int((e >> (8 * (k % 4) + 4 * (k / 4))) & 0xF) - 1;
+                o[8 * gg + k] = sycl::half(dl * ((float) v + delta));
+            }
+        }
+        *reinterpret_cast<sycl::vec<sycl::half, 16>*>(col + 16 * hl) = o;
+    }
+};
+#endif
 template <int TYPE> struct Raw {   // the other formats: ggml's dequantize formula a value, on the block where it lies
     const uint8_t* bp;
     static Raw load(const uint8_t* bp, int) { return {bp}; }
