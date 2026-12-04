@@ -133,7 +133,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_I8_GRF` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
 | `STRATA_I8_MT` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
 | `STRATA_I8_WG` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
-| `STRATA_INK_FAST_CTRL` | on / off | NVIDIA and AMD | - |
+| `STRATA_INK_FAST_CTRL` | on / off | NVIDIA and AMD, Intel Arc | - |
 | `STRATA_INK_GQA` | number | Mac | - |
 | `STRATA_INK_LOOPCD_HIDDEN` | number | NVIDIA and AMD | [inkling.md](models/inkling.md) |
 | `STRATA_INK_LOOP_BF16` | number | NVIDIA and AMD | - |
@@ -427,7 +427,7 @@ version made it the default.
 | `STRATA_IGPU_PROMPT_SET` | on / off | NVIDIA and AMD | v0.2.16 | [AMD_HIP.md](AMD_HIP.md), [RADEON_780M.md](RADEON_780M.md), [release-notes-0.2.1.md](release-notes-0.2.1.md) |
 | `STRATA_IL_PAD` | number | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_INK_ATTN_WIN` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_INK_FLASH` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_INK_FLASH` | on / off | NVIDIA and AMD, Intel Arc | - | - |
 | `STRATA_INK_FLASH_TOKENS` | number | NVIDIA and AMD | - | - |
 | `STRATA_INK_KERNEL_TABLES` | on / off | NVIDIA | - | [inkling.md](models/inkling.md) |
 | `STRATA_INK_MMA75` | on / off | NVIDIA and AMD | - | [inkling.md](models/inkling.md) |

@@ -66,6 +66,16 @@ inline float half_to_float(uint16_t h) { return (float) sycl::bit_cast<sycl::hal
 inline uint16_t float_to_half(float f) { return sycl::bit_cast<uint16_t>(sycl::half(f)); }   // round to nearest even
 inline float bf16_to_float(uint16_t b) { return sycl::bit_cast<float>(uint32_t(b) << 16); }
 
+// Entry i of an array a kernel captured (a launch's per-row pointers): read with constant indices only.  Indexed at
+// run time, the compiler copies the whole array into each work-item's private memory (InkAttnRows' 576 bytes made
+// the value and join kernels of a single token take about 1 ms a launch on an Arc B390).
+template <class T, int N> inline T pick(const T (&v)[N], int i) {
+    T r = v[0];
+#pragma unroll
+    for (int k = 1; k < N; ++k) r = k == i ? v[k] : r;
+    return r;
+}
+
 // CUDA's __expf etc. are approximations; the CUDA build of poly uses the full functions (no --use_fast_math) except
 // where a kernel says so, and so does this port.
 inline float silu(float x) { return x / (1.0f + sycl::exp(-x)); }

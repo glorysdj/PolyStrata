@@ -1,5 +1,5 @@
 // engine/sycl/poly_tests/mmq_test.cpp - Mmq's experts' products (the XMX kernels) against the host: random blocks of IQ3_XXS, IQ4_XS and
-// Q6_K (their fp16 scales small and finite), dequantized by strata_quant, times the rows in floats, summed in double.
+// Q6_K and the other formats the port takes (their fp16 scales, or NVFP4's UE4M3 scale bytes, small and finite), dequantized by strata_quant, times the rows in floats, summed in double.
 // 6 matrices of uneven rows (0, 3, 37, 70, 9 and 300: one tile, part tiles, more than a work-group's 64 or 128), the rows' products
 // written by ids.  Fails past a relative error of the row's sum of magnitudes of 2e-3 (the rows rounded to halves).  With
 // STRATA_SYCL_MMQ_XMX=0 (the integer kernel) the rows are int8, a scale for 32 values: against the rows rounded the same
@@ -21,7 +21,7 @@
 
 namespace strata::gpu { sycl::queue& sycl_queue(void*); }
 
-struct Fmt { int type, bytes; std::vector<int> half_at; const char* name; int qk = 256; };
+struct Fmt { int type, bytes; std::vector<int> half_at; const char* name; int qk = 256; int ue4m3 = 0; int e8m0 = 0; };
 
 int main() {
     using strata::poly::Mmq;
@@ -31,7 +31,9 @@ int main() {
     const Fmt fmts[] = {{18, 98, {0}, "IQ3_XXS"}, {23, 136, {0}, "IQ4_XS"}, {14, 210, {208}, "Q6_K"},
                        {10, 84, {80, 82}, "Q2_K"},  {17, 74, {0}, "IQ2_XS"},
                        {11, 110, {108}, "Q3_K"},    {12, 144, {0, 2}, "Q4_K"},  {13, 176, {0, 2}, "Q5_K"},
-                       {8, 34, {0}, "Q8_0", 32}};
+                       {8, 34, {0}, "Q8_0", 32}, {40, 36, {}, "NVFP4", 64, 4},
+                       {16, 66, {0}, "IQ2_XXS"}, {22, 82, {0}, "IQ2_S"}, {21, 110, {0}, "IQ3_S"}, {19, 50, {0}, "IQ1_S"},
+                       {20, 18, {0}, "IQ4_NL", 32}, {39, 17, {}, "MXFP4", 32, 0, 1}, {42, 18, {0}, "Q2_0", 64}};
     std::mt19937 rng(11);
     std::uniform_real_distribution<float> u(-1.f, 1.f);
     const std::vector<int> each = {0, 3, 37, 70, 9, 300};   // 300: more than 128, the work-groups of 2 or 4 sub-groups a tile
@@ -55,6 +57,10 @@ int main() {
                     const sycl::half h(0.001f + 0.01f * std::fabs(u(rng)));
                     std::memcpy(&w[blk * f.bytes + at], &h, 2);
                 }
+            for (size_t blk = 0; blk < w.size() / f.bytes; ++blk)   // UE4M3 scale bytes (NVFP4's four): 2^-3 to about 2^-1
+                for (int k = 0; k < f.ue4m3; ++k) w[blk * f.bytes + k] = uint8_t(0x28 + rng() % 0x10);
+            for (size_t blk = 0; f.e8m0 && blk < w.size() / f.bytes; ++blk)   // MXFP4's E8M0 exponent: 2^-9 to 2^-2
+                w[blk * f.bytes] = uint8_t(118 + rng() % 8);
             std::vector<float> x(size_t(rows) * w_cols);
             for (auto& v : x) v = u(rng) * 3.f * (u(rng) > 0.98f ? 20.f : 1.f);   // a few large values, as activations have
             auto* dw = sycl::malloc_device<uint8_t>(w.size(), q);
