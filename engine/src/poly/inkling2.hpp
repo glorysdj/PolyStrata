@@ -23,6 +23,7 @@ class Inkling2 final : public Engine {
 public:
     Inkling2();
     ~Inkling2() override;
+    int unpadded_vocab() const override { return n_unpadded_ > 0 ? n_unpadded_ : n_vocab_; }
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
@@ -63,8 +64,13 @@ protected:
 #if !defined(STRATA_GPU_METAL)
     void bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n) override;
 #endif
+#if defined(STRATA_GPU_METAL)
+    // On Metal with interval hazard tracking & ICB replay, encode all layers in one CB without splitting.
+    int whole_first_layers() const override { return 0; }
+#else
     // a layer is some 20 launches: the card has 4 layers' work while the host launches the other 44
     int whole_first_layers() const override { return 4; }
+#endif
     // its kernels in inkling2.cu wait for the launch before them in pdl_wait()
     bool whole_pdl() const override { return true; }
 #if defined(STRATA_USE_HIP)

@@ -16,12 +16,14 @@
 
 #include "cpu_experts.hpp"
 #include "strata/poly/kernels.hpp"
+#include "strata/poly/vram_budget.hpp"
 
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -158,6 +160,7 @@ struct Options {
     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
                                   ///< step()); 0: one sequence
     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
+    bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -268,6 +271,7 @@ public:
     void load(const Options& o);
 
     int n_vocab() const { return n_vocab_; }
+    virtual int unpadded_vocab() const { return next_ ? next_->unpadded_vocab() : n_vocab_; }
     /// The rows of the output a guess is picked from.  A guess that is never right costs a window's place and no
     /// token, so the rare tokens may be left out, where the vocabulary has the common ones first.
     int draft_rows() const {
@@ -308,6 +312,8 @@ public:
     /// Feed n tokens from position pos().  With want_logits, logits() then holds the scores of the token after the
     /// last one.
     void eval(const int32_t* tokens, int n, bool want_logits);
+    void eval_all_logits(const int32_t* tokens, int n,
+                         const std::function<void(int off, int count, const float* block)>& on_slice);
     const float* logits() const { return next_ ? next_->logits() : h_logits_; }
     /// Feed n tokens of a prompt, none of them a picture's row, as eval() without logits would in calls of
     /// max_rows(): the same tokens a call.  With experts outside the cache it is faster than those calls, the
@@ -469,6 +475,11 @@ public:
     /// Returns the bytes given back, which mind_vram() hands to the expert cache.
     size_t trim_kv(int64_t end);
     void save_profile() const;
+    /// Runtime host RAM floor enforcement: updates minimum free host RAM target (recursively across split cards)
+    /// and proactively shrinks releasable host buffers (h_marks_, h_res_, unlocked kept_ / cold mmap pages, images).
+    void set_host_min_free_bytes(uint64_t bytes);
+    void note_host_ram_ok();
+    size_t shrink_host_ram();
 
     /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One
     /// is bound at a time, and every call above but step() is the bound one's.  bind(s) leaves the bound one as it
@@ -770,9 +781,11 @@ protected:
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
+    void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
-    void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x);
+    void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
+    const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true) const;
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
     ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
     void fill_expert_cache();
@@ -912,8 +925,15 @@ protected:
     /// The pool (Options::vram_pool): handles of pg_ bytes, claimed once, that the maps take from and the unmaps give to.
     void vpool_claim(size_t bytes);
     bool vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed);
+    bool vpool_release(size_t target_bytes, size_t* released_out = nullptr);
     size_t vpool_bytes() const { return vpool_.size() * pg_; }
     size_t kv_step_bytes() const;
+    size_t total_kv_mapped_bytes() const;
+    size_t pool_bytes_total() const;
+    size_t projected_step_kv_bytes(const int* seqs, int n, const int32_t* guesses) const;
+    VramBudgetConfig vram_budget_config() const;
+    VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force);
+    bool ensure_vram_for_kv(size_t more, bool allow_reclaim);
     void shrink_cache(size_t bytes);
     int grow_cache(size_t bytes, bool later = false);
     /// The buffers only a prompt's calls use (alloc()): mapped apart, and the expert cache's between prompts.
@@ -1161,8 +1181,12 @@ protected:
     bool pool_on_ = false;       ///< Options::vram_pool, with VMM
     bool pool_claimed_ = false;  ///< fill_expert_cache() has claimed the pool
     size_t pg_ = 0;              ///< the pool's handle size
+    size_t pool_cap_bytes_ = 0;  ///< max pool budget at load for recovery after external pressure
     std::vector<unsigned long long> vpool_;   ///< the pool's handles that are not mapped
     int device_ = 0;
+    bool luid_valid_ = false;
+    uint8_t luid_[8] = {};
+    VramBudgetRateLimiter vram_limiter_;
     size_t grain_ = 0;           ///< what the card maps VRAM in
     std::vector<Kv> kv_;         ///< the attention caches that grow with the sequence
     int64_t kv_rows_ = 0;        ///< the rows they have VRAM for
@@ -1253,12 +1277,16 @@ protected:
     int way_backoff_[9] = {};    ///< the way behind waits kWayAgain << this many windows of the size
     bool halves_ = false;        ///< the way of the window under way
     float *wlogits_ = nullptr, *h_wlogits_ = nullptr;   ///< a window's logits, token after token: VRAM and pinned
+    int wlogits_rows_ = 0;
     uint8_t* h_state_ = nullptr;   ///< pinned: save_state()'s way to its caller's memory, and read()'s checkpoints'
     void* ev_saved_ = nullptr;     ///< marks read()'s copy of a checkpoint's state into one of them
     size_t h_state_bytes_ = 0;
     std::vector<uint8_t*> h_marks_;   ///< pinned: read()'s checkpoints' states after the first (mark_buffers())
     size_t h_mark_bytes_ = 0;         ///< the size of each of them
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
+    bool in_read_ = false;            ///< true while Engine::read() / read_groups() holds staged mark pointers
+    bool host_pages_dropped_ = false; ///< latch preventing repeated drop_pages() spam when kept_ is empty
+    uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
     void state_out(const uint8_t* from, uint8_t* to);
     std::vector<uint8_t*> stage_marks(const Mark* marks, int n_marks);
     void mark_buffers();
@@ -1287,6 +1315,7 @@ protected:
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
     void* mqu_ = nullptr;   ///< the rows quantized for up's product, in a layer whose up is not gate's type
     void* mqx_ = nullptr;                                   ///< lin()'s tokens quantized for a product
+    size_t mqx_bytes_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...
     int32_t *d_ex_ = nullptr, *h_ex_ = nullptr;   ///< a prompt batch's rows' experts (ExpertScales), in VRAM and pinned
@@ -1413,6 +1442,8 @@ protected:
     /// (ram_keep(), at the load and after a long prompt); the others come from pool_
     std::vector<uint8_t> kept_;
     size_t outside_bytes_ = 0;   ///< the routed experts the card does not have, after load()
+    bool bounded_pinned_ = false;   ///< --lock-experts combined with --ram-experts-mib >= 0
+    std::vector<std::pair<void*, uint64_t>> pinned_host_ranges_;   ///< host buffers locked via lock_resident_ranges()
     void rekeep();
     struct FileView {
         const uint8_t* base;
@@ -1538,7 +1569,7 @@ protected:
     size_t cold_lut_bytes_ = 0;
     size_t cold_lut_orig_bytes_ = 0;
     double cold_lut_repack_s_ = 0.0;
-    void build_cold_lut();
+    void build_cold_lut(size_t budget_bytes = SIZE_MAX, const std::vector<std::pair<int, int>>* only_experts = nullptr);
     bool has_cold_lut(int il, int e) const {
         return !cold_lut_entries_.empty() &&
                cold_lut_entries_[(size_t) il * (size_t) n_expert_ + (size_t) e].gate != nullptr;
