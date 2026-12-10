@@ -53640,6 +53640,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_GEMV_SG",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/basic.cpp",
+     "line": 77,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 takes the work-group kernel for one token's BF16/F32 products (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_GRAPHS",
    "backends": [
     "sycl"
@@ -54116,6 +54149,84 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_MMQ_PRE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 2492,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 2508,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 2519,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 reads the XMX expert products' weights two blocks ahead for every format (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_MMQ_SWIGLU",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 2695,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 runs a prompt's expert gate/up product and SwiGLU as two launches (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_MMQ_XMX",
    "backends": [
     "sycl"
@@ -54182,6 +54293,39 @@
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "strata-poly on SYCL: =0 the XMX products read B through local memory",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_MOE_HALF",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 2735,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =1 a prompt's expert down products write halves and moe_sum adds them (other bits)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54297,6 +54441,204 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_Q4_ATTN_VAHEAD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/qwen4_qsa.cpp",
+     "line": 58,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =0 a prompt's QSA attention loads each value as it adds it (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_Q4_DEFER_GR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 46,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =0 writes a prompt layer's FFN residual at once instead of in the next layer's read (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_Q4_GDN_CHUNK",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/qwen4_gdn.cpp",
+     "line": 420,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =1 a prompt's delta-net layers in chunks (other bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_Q4_GDN_COLS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/qwen4_gdn.cpp",
+     "line": 408,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: columns a sub-group of a prompt's delta-net recurrence (4; 2 or 8; 0 = one, the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_Q4_GR_NO_XN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 1821,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =0 a prompt's HC norm writes its normalized rows instead of 1/rms (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_Q4_PATTN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/qwen4_qsa.cpp",
+     "line": 501,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =1 a prompt's QSA attention on fp16 XMX products (other bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_QSA_CHUNK_DOWN",
    "backends": [
     "sycl"
@@ -54365,6 +54707,39 @@
    "status": "rollback",
    "owner": "sycl",
    "note": "ON by default; =0 turns it off: the vector variant of the QSA value kernel with 8 keys (sycl/src/kernels/cuda/qsa_decode_attn.dp.cpp:2569). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_QUANTIZE_ONCE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 7086,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 quantizes a prompt's input again for each product that reads it (the same bits)",
    "retire_after": "",
    "retired_in": ""
   },

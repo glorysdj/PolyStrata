@@ -66,9 +66,68 @@ void gemv_rows(const W* w, const float* x, float* y, int n_in, int n_out, int ro
     });
 }
 
+// One token's gemv() with a sub-group of 32 an output, 8 outputs a work-group, and no local memory or barrier; with two
+// matrices (gemv_pair()) both in one launch, the second's outputs after the first's.  The sums are gemv()'s: gemv() has
+// T threads an output (32 or sum_threads(n_in)), thread t adds w[i] * x[i] for i = t, t + T, ... and block_sum() then
+// adds each warp's warp_sum() of those, warp 0 first.  Here lane l keeps thread 32 v + l's sum in acc[v] for each of
+// the T / 32 warps v and adds their warp_sum()s in the same order, so every output has gemv()'s bits.  gemv() spends
+// a work-group of up to 1,024 items and two barriers on an output: Qwen4's router (2048 x 256, BF16) took 19.5 us a
+// launch on an Arc B390, against 9.2 us to read its weights.  STRATA_SYCL_GEMV_SG=0 runs gemv() (read at each call).
+bool gemv_sg_on() {
+    const char* v = std::getenv("STRATA_SYCL_GEMV_SG");
+    return !(v && v[0] == '0');
+}
+constexpr int kSgOuts = 8;
+template <class W, int NW>
+void gemv_sg_nw(const W* w1, const W* w2, const float* x, float* y1, float* y2, int n_in, int n1, int n2, int per1,
+                int per2, void* stream) {
+    const int all = n1 + n2;
+    const size_t items = size_t((all + kSgOuts - 1) / kSgOuts) * kSgOuts * WARP;
+    q(stream).parallel_for(sycl::nd_range<1>(items, kSgOuts * WARP), [=](sycl::nd_item<1> it) STRATA_SG32 {
+        const auto sg = it.get_sub_group();
+        const int o = int(it.get_group(0)) * kSgOuts + int(sg.get_group_linear_id());
+        if (o >= all) return;   // a whole sub-group: nothing below waits for another
+        const int lane = int(sg.get_local_linear_id());
+        const bool second = o >= n1;
+        const int oo = second ? o - n1 : o;
+        const W* wr = (second ? w2 : w1) + size_t(oo) * n_in;
+        const float* xr = x + size_t(oo / (second ? per2 : per1)) * n_in;
+        constexpr int T = NW * WARP;
+        float acc[NW];
+#pragma unroll
+        for (int v = 0; v < NW; ++v) acc[v] = 0.0f;
+        for (int base = 0; base < n_in; base += T)
+#pragma unroll
+            for (int v = 0; v < NW; ++v) {
+                const int i = base + v * WARP + lane;
+                if (i < n_in) acc[v] += ldw(wr, i) * xr[i];
+            }
+        float s = 0.0f;
+#pragma unroll
+        for (int v = 0; v < NW; ++v) s += warp_sum(acc[v]);
+        if (lane == 0) (second ? y2 : y1)[oo] = s;
+    });
+}
+// false where gemv()'s thread count has no instance here (it is 32, 128, 256, 512 or 1,024)
+template <class W>
+bool gemv_sg(const W* w1, const W* w2, const float* x, float* y1, float* y2, int n_in, int n1, int n2, int per1,
+             int per2, void* stream) {
+    if (n1 + n2 <= 0 || n_in <= 0 || !gemv_sg_on()) return false;
+    switch (n_in >= 128 ? sum_threads(n_in) : 32) {
+        case 32: gemv_sg_nw<W, 1>(w1, w2, x, y1, y2, n_in, n1, n2, per1, per2, stream); return true;
+        case 128: gemv_sg_nw<W, 4>(w1, w2, x, y1, y2, n_in, n1, n2, per1, per2, stream); return true;
+        case 256: gemv_sg_nw<W, 8>(w1, w2, x, y1, y2, n_in, n1, n2, per1, per2, stream); return true;
+        case 512: gemv_sg_nw<W, 16>(w1, w2, x, y1, y2, n_in, n1, n2, per1, per2, stream); return true;
+        case 1024: gemv_sg_nw<W, 32>(w1, w2, x, y1, y2, n_in, n1, n2, per1, per2, stream); return true;
+        default: return false;
+    }
+}
+
 template <class W>
 void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
     if (rows > 1) return gemv_rows(w, x, y, n_in, n_out, rows_per_x, rows, stream);
+    if (rows == 1 && gemv_sg(w, (const W*) nullptr, x, y, (float*) nullptr, n_in, n_out, 0, rows_per_x, 1, stream))
+        return;
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
     with_local(stream, grid(n_out, rows, 1, threads), 32, [=](sycl::nd_item<3> it, float* part) {
         const Cu c{it};
@@ -118,9 +177,15 @@ void gemv_bf16(const uint16_t* w, const float* x, float* y, int n_in, int n_out,
                void* stream) {
     gemv(w, x, y, n_in, n_out, rows_per_x, rows, stream);
 }
-// two launches of gemv's kernel: an output's sum is the same as CUDA's pair kernel gives it
+// one token: one launch of gemv_sg() for both; otherwise two launches of gemv's kernel.  An output's sum is the same
+// as CUDA's pair kernel gives it either way.
 void gemv_pair(int type, const void* w1, const void* w2, const float* x, float* y1, float* y2, int n_in, int n_out1,
                int n_out2, int rows, void* stream) {
+    if (rows == 1 && (type == 1 ? gemv_sg((const uint16_t*) w1, (const uint16_t*) w2, x, y1, y2, n_in, n_out1, n_out2,
+                                          n_out1, n_out2, stream)
+                                : gemv_sg((const float*) w1, (const float*) w2, x, y1, y2, n_in, n_out1, n_out2, n_out1,
+                                          n_out2, stream)))
+        return;
     if (type == 1) {
         gemv((const uint16_t*) w1, x, y1, n_in, n_out1, n_out1, rows, stream);
         gemv((const uint16_t*) w2, x, y2, n_in, n_out2, n_out2, rows, stream);
@@ -185,6 +250,51 @@ void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float 
         const float g = sycl::fmin(row[i] * sg, limit);
         const float u = sycl::fmin(sycl::fmax(row[n + i] * su, -limit), limit);
         out[size_t(r) * n + i] = g / (1.0f + sycl::exp(-g)) * u;
+    });
+}
+
+// swiglu_clamp_rows' values quantized where they are made: a sub-group of 32 holds one q8_1 block and writes the
+// bytes native_quantize_q8_1() (mmvq.cpp's quantize_one()) gives the float row
+void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream,
+                          const ExpertScales* scales) {
+    if (rows <= 0) return;
+    if (n % 32 != 0) throw std::invalid_argument("swiglu_clamp_q8_rows: requires n % 32 == 0");
+    struct QB {
+        sycl::half2 ds;
+        int8_t qs[32];
+    };
+    static_assert(sizeof(QB) == 36, "q8_1 block");
+    QB* y = (QB*) q8;
+    ExpertScales s = scales ? *scales : ExpertScales{};
+    const unsigned per = 256, gx = unsigned((n + per - 1) / per);
+    q(stream).parallel_for(grid(gx, unsigned(rows), 1, per), [=](sycl::nd_item<3> it) STRATA_SG32 {
+        const Cu c{it};
+        const int i = c.bx() * c.dx() + c.tx();
+        if (i >= n) return;   // n % 32 == 0: a sub-group is all in or all out
+        const int r = c.by();
+        const float* row = gate_up + size_t(r) * 2 * n;
+        float sg = 1.0f, su = 1.0f;
+        if (s.gate || s.up) {
+            const int e = s.ids ? s.ids[r] : pick(s.e, r);   // pick(): no private copy of e[] (dev.hpp)
+            sg = s.gate ? s.gate[e] : 1.0f;
+            su = s.up ? s.up[e] : 1.0f;
+        }
+        const float g = sycl::fmin(row[i] * sg, limit);
+        const float u = sycl::fmin(sycl::fmax(row[n + i] * su, -limit), limit);
+        const float h = g / (1.0f + sycl::exp(-g)) * u;
+        const float amax = warp_max(sycl::fabs(h));
+        const float sum = warp_sum(h);
+        constexpr float kHalfMax = 65504.0f;
+        const auto finite = [](float v) { return sycl::fabs(v) > kHalfMax ? sycl::copysign(kHalfMax, v) : v; };
+        const float d = finite(amax / 127.0f);
+        int8_t qv = 0;
+        if (amax != 0.0f) {
+            const float rr = sycl::round(h / d);
+            qv = (int8_t) (rr > 127.0f ? 127.0f : rr < -127.0f ? -127.0f : rr);
+        }
+        const size_t idx = size_t(r) * n + i;
+        y[idx >> 5].qs[idx & 31] = qv;
+        if ((idx & 31) == 0) y[idx >> 5].ds = sycl::half2(sycl::half(finite(d)), sycl::half(finite(sum)));
     });
 }
 
@@ -655,6 +765,13 @@ inline bool gdn_chunk_on() {
 }
 
 }  // namespace
+
+// basic.cpp's chunked scan for another family's gated delta net (qwen4_gdn.cpp's gdn_step_sigmoid(), opt-in there):
+// the same inputs as gdn_step()'s update (q and k normed, decay and share per token and head), a head of 128 values
+void gdn_chunked_scan(const float* qkv, const float* decay, const float* share, float* s, float* out, int n_head,
+                      int k_heads, int rows, void* stream) {
+    gdn_chunked(qkv, decay, share, s, out, n_head, k_heads, rows, stream);
+}
 
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
               const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
@@ -1394,6 +1511,17 @@ void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int 
         const size_t r = id[0], i = id[1], first = r * n_used;
         float s = 0.0f;
         for (int k = 0; k < n_used; ++k) s += w[first + k] * x[(first + k) * n + i];
+        acc[r * n + i] += s;
+    });
+}
+
+// moe_sum() of the experts' rows as halves (Mmq::mul_half()), the same order of sums
+void moe_sum_half(const void* xh, const float* w, float* acc, int n, int n_used, int rows, void* stream) {
+    const auto* x = static_cast<const sycl::half*>(xh);
+    q(stream).parallel_for(sycl::range<2>(size_t(rows), size_t(n)), [=](sycl::id<2> id) {
+        const size_t r = id[0], i = id[1], first = r * n_used;
+        float s = 0.0f;
+        for (int k = 0; k < n_used; ++k) s += w[first + k] * float(x[(first + k) * n + i]);
         acc[r * n + i] += s;
     });
 }

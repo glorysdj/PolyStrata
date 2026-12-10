@@ -1489,6 +1489,7 @@ constexpr int XMX_PAD = 8;    // rows of halves behind the last that a tile of 8
 inline size_t xq_halves_at(int64_t rows, int64_t cols) {   // the halves' byte offset in xq
     return (size_t(rows) * size_t(cols / 32) * sizeof(block_q8_1) + 255) / 256 * 256;
 }
+size_t mmq_halves_at(int64_t rows, int64_t cols) { return xq_halves_at(rows, cols); }
 
 // The XMX products' decode.  A lane takes a piece of a block: 16 values, half s % 2 of 32-value chunk s / 2.
 // Raw<T>::load reads its bytes; Raw<T>::put writes its values (ggml's dequantize formulas, the same floats) as halves,
@@ -2246,10 +2247,19 @@ void mmq_xmx(const uint8_t* w, const int64_t* at, size_t stride, int n, const sy
 // dpas's B operand (lane = column, pairs of k); A comes by 2D block loads (rows past the batch read as zeros); the sums
 // go out from their registers.  No local memory but the table, no barrier.  The same halves, the same dpas in the same
 // order (k 16 at a time into one sum), so the same bits as mmq_xmx.
-template <int TYPE, int SGS, int TOK, bool PARTS = true>
+// SWI: a gate_up matrix (ff gate rows, then ff up rows) whose products go through swiglu_clamp_i8_rows() in the kernel:
+// a work-group's first SGS / 2 sub-groups take gate rows, the others the same up rows; the up sums pass through local
+// memory and the gate sub-groups write swiglu's halves to yh (ff a row, row ids[t]) as that kernel would, dst unused.
+struct Swi {
+    sycl::half* yh = nullptr;
+    int ff = 0;
+    float limit = 0.0f;
+    sycl::half* dh = nullptr;   // HO: the sums as halves here (Mmq::mul_half()), dst not written
+};
+template <int TYPE, int SGS, int TOK, bool PARTS = true, int PREV = 2, bool SWI = false, bool HO = false>
 void mmq_xmx_r(const uint8_t* w, const int64_t* at, size_t stride, int n, const sycl::half* xh, const int32_t* bounds,
                const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, int w_rows, int w_cols,
-               void* stream) {
+               void* stream, Swi sw = Swi{}) {
     using F = Fmt<TYPE>;
     const int chunks = int((max_rows + TOK - 1) / TOK);
     if (chunks == 0) return;
@@ -2257,6 +2267,7 @@ void mmq_xmx_r(const uint8_t* w, const int64_t* at, size_t stride, int n, const 
     const size_t groups = size_t(w_rows / (16 * SGS));
     qq.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> lt(sycl::range<1>(strata::kernels::kTable<TYPE> ? 256 : 1), h);
+        sycl::local_accessor<float, 1> lu(sycl::range<1>(SWI ? size_t(SGS / 2) * 16 * TOK : 1), h);   // SWI: up sums
         h.parallel_for(sycl::nd_range<2>({size_t(n) * size_t(chunks), groups * SGS * 16}, {1, SGS * 16}),
                        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
             auto sg = it.get_sub_group();
@@ -2273,7 +2284,10 @@ void mmq_xmx_r(const uint8_t* w, const int64_t* at, size_t stride, int n, const 
             }
             const int64_t t1 = sycl::min<int64_t>(r_hi, t0 + TOK);
             const int mt = int((t1 - t0 + 7) / 8);
-            const int row0 = int(it.get_group(1)) * (16 * SGS) + 16 * sgi;
+            // SWI: gate rows jb.., the up sub-groups the same up rows ff + jb..
+            const int jb = SWI ? int(it.get_group(1)) * (8 * SGS) + 16 * (sgi % (SGS / 2)) : 0;
+            const bool upper = SWI && sgi >= SGS / 2;
+            const int row0 = SWI ? jb + (upper ? sw.ff : 0) : int(it.get_group(1)) * (16 * SGS) + 16 * sgi;
             const uint8_t* we = at ? w + at[e] : w + size_t(e) * stride;
             const size_t row_bytes = size_t(w_cols / F::QK) * F::BYTES;
             const uint8_t* wr = we + size_t(row0 + lane) * row_bytes;
@@ -2282,7 +2296,7 @@ void mmq_xmx_r(const uint8_t* w, const int64_t* at, size_t stride, int n, const 
             // stored): no branch between a step's products, so the tiles' loads overlap the products before them.
             // Each row's sums are the same products in the same order whatever MT, so the same bits.
             auto body = [&](auto mtc) {
-                constexpr int MT = decltype(mtc)::value, PRE = 2;
+                constexpr int MT = decltype(mtc)::value, PRE = PREV < MT ? PREV : MT;
                 xe::f8v acc[MT];
 #pragma unroll
                 for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
@@ -2342,13 +2356,42 @@ void mmq_xmx_r(const uint8_t* w, const int64_t* at, size_t stride, int n, const 
                         step(k0, v);
                     }
                 }
+                if constexpr (SWI) {
+                    float* up = lu.template get_multi_ptr<sycl::access::decorated::no>().get();
+                    const int sb = sgi % (SGS / 2);
+                    if (upper)
 #pragma unroll
-                for (int m = 0; m < MT; ++m)
+                        for (int m = 0; m < MT; ++m)
 #pragma unroll
-                    for (int r = 0; r < 8; ++r) {
-                        const int64_t t = t0 + 8 * m + r;
-                        if (t < t1) dst[size_t(ids ? ids[t] : t) * size_t(ld_dst) + row0 + lane] = acc[m][r];
+                            for (int r = 0; r < 8; ++r) up[(size_t(sb) * TOK + 8 * m + r) * 16 + lane] = acc[m][r];
+                    sycl::group_barrier(it.get_group());
+                    if (!upper) {
+                        const float limit = sw.limit;
+#pragma unroll
+                        for (int m = 0; m < MT; ++m)
+#pragma unroll
+                            for (int r = 0; r < 8; ++r) {
+                                const int64_t t = t0 + 8 * m + r;
+                                if (t >= t1) continue;
+                                // swiglu_clamp_i8_rows()'s value of these sums (its scales 1)
+                                const float g = sycl::fmin(acc[m][r] * 1.0f, limit);
+                                const float u = sycl::fmin(sycl::fmax(up[(size_t(sb) * TOK + 8 * m + r) * 16 + lane] * 1.0f, -limit), limit);
+                                sw.yh[size_t(ids ? ids[t] : t) * size_t(sw.ff) + jb + lane] =
+                                    sycl::half(sycl::clamp(g / (1.0f + sycl::exp(-g)) * u, -65504.0f, 65504.0f));
+                            }
                     }
+                } else {
+#pragma unroll
+                    for (int m = 0; m < MT; ++m)
+#pragma unroll
+                        for (int r = 0; r < 8; ++r) {
+                            const int64_t t = t0 + 8 * m + r;
+                            if (t >= t1) continue;
+                            const size_t o = size_t(ids ? ids[t] : t) * size_t(ld_dst) + row0 + lane;
+                            if constexpr (HO) sw.dh[o] = sycl::half(sycl::clamp(acc[m][r], -65504.0f, 65504.0f));
+                            else dst[o] = acc[m][r];
+                        }
+                }
             };
             if (mt <= 2) body(std::integral_constant<int, 2>{});
             else if (TOK == 32 || mt <= 4) body(std::integral_constant<int, 4>{});
@@ -2442,13 +2485,44 @@ template <int TYPE, int SGS, class... A> void mmq_xmx_tok(int tok, A... a) {
                 else mmq_xmx_r<TYPE, SGS, 64, false>(a...);
                 return;
             }
+        // Tiles of xq loaded ahead in a step, a format's best in the replayed launches of a 4096-token Qwen4 prompt
+        // (64 rows a work-group; the same products in the same order, so the same bits): Q4_K 6 (201 -> 191 ms),
+        // Q5_K 4 (303 -> 259 ms), else 2.  STRATA_SYCL_MMQ_PRE=0: 2 for all, as before.
+        static const bool pre_on = [] {
+            const char* v = std::getenv("STRATA_SYCL_MMQ_PRE");
+            return !(v && v[0] == '0');
+        }();
         if (tok == 32) mmq_xmx_r<TYPE, SGS, 32>(a...);
+        else if (pre_on && TYPE == 12) mmq_xmx_r<TYPE, SGS, 64, true, 6>(a...);
+        else if (pre_on && TYPE == 13) mmq_xmx_r<TYPE, SGS, 64, true, 4>(a...);
         else mmq_xmx_r<TYPE, SGS, 64>(a...);
         return;
     }
     if (tok == 16) mmq_xmx<TYPE, SGS, 16>(a...);
     else if (tok == 32) mmq_xmx<TYPE, SGS, 32>(a...);
     else mmq_xmx<TYPE, SGS, 64>(a...);
+}
+// mmq_xmx_tok()'s kernel with SWI (Mmq::mul_swiglu()), the same tiles ahead
+template <int TYPE, int SGS, class... A> void mmq_xmx_swi(int tok, A... a) {
+    static const bool pre_on = [] {
+        const char* v = std::getenv("STRATA_SYCL_MMQ_PRE");
+        return !(v && v[0] == '0');
+    }();
+    if (tok == 32) mmq_xmx_r<TYPE, SGS, 32, true, 2, true>(a...);
+    else if (pre_on && TYPE == 12) mmq_xmx_r<TYPE, SGS, 64, true, 6, true>(a...);
+    else if (pre_on && TYPE == 13) mmq_xmx_r<TYPE, SGS, 64, true, 4, true>(a...);
+    else mmq_xmx_r<TYPE, SGS, 64, true, 2, true>(a...);
+}
+// mmq_xmx_tok()'s kernel with HO (Mmq::mul_half()), the same tiles ahead
+template <int TYPE, int SGS, class... A> void mmq_xmx_ho(int tok, A... a) {
+    static const bool pre_on = [] {
+        const char* v = std::getenv("STRATA_SYCL_MMQ_PRE");
+        return !(v && v[0] == '0');
+    }();
+    if (tok == 32) mmq_xmx_r<TYPE, SGS, 32, true, 2, false, true>(a...);
+    else if (pre_on && TYPE == 12) mmq_xmx_r<TYPE, SGS, 64, true, 6, false, true>(a...);
+    else if (pre_on && TYPE == 13) mmq_xmx_r<TYPE, SGS, 64, true, 4, false, true>(a...);
+    else mmq_xmx_r<TYPE, SGS, 64, true, 2, false, true>(a...);
 }
 // tok: rows of xq a work-group takes, 16, 32 or 64 (mmq_xmx_r: 32 or 64)
 template <int TYPE, class... A> void mmq_xmx_any(int sgs, int tok, A... a) {
@@ -2612,6 +2686,81 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
         mmq_launch<t()>(static_cast<const uint8_t*>(w), nullptr, stride, n, static_cast<const block_q8_1*>(xq), bounds, ids,
                         total_rows, bounds ? max_rows : total_rows, dst, ld_dst, int(w_rows), int(w_cols), stream);
     });
+}
+
+// The K formats a gate_up product takes swiglu into (Qwen4's experts: Q4_K, Q5_K, Q6_K), on mmq_xmx_r with 8 or 16
+// sub-groups a work-group: each a gate row block and its up rows.  STRATA_SYCL_MMQ_SWIGLU=0: never.
+bool Mmq::swiglu_fits(int ggml_type, int64_t w_rows, int64_t w_cols) {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SYCL_MMQ_SWIGLU");
+        return !(v && v[0] == '0');
+    }();
+    const int sgs = xmx_sgs(w_rows);
+    return on && xmx_on() && xmx_reg_on() && k_parts_on() && w_cols % 256 == 0 && w_rows % 2 == 0 && sgs >= 8 &&
+           (w_rows / 2) % (8 * sgs) == 0 && (ggml_type == 12 || ggml_type == 13 || ggml_type == 14);
+}
+
+void Mmq::mul_swiglu(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                     const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, void* xq_out,
+                     int64_t out_rows, float limit, void* stream) {
+    if (!swiglu_fits(ggml_type, w_rows, w_cols)) throw std::runtime_error("Mmq::mul_swiglu: not for this matrix");
+    if (n <= 0 || max_rows <= 0) return;
+    const auto* xh = reinterpret_cast<const sycl::half*>(static_cast<const uint8_t*>(xq) + xq_halves_at(total_rows, w_cols));
+    const int64_t ff = w_rows / 2;
+    Swi sw;
+    sw.yh = reinterpret_cast<sycl::half*>(static_cast<uint8_t*>(xq_out) + xq_halves_at(out_rows, ff));
+    sw.ff = int(ff);
+    sw.limit = limit;
+    const int sgs = xmx_sgs(w_rows), tok = xmx_tok(bounds ? max_rows : total_rows);
+    const int64_t most = bounds ? max_rows : total_rows;
+    auto go = [&](auto t) {
+        constexpr int T = decltype(t)::value;
+        if constexpr (T == 12 || T == 13 || T == 14) {
+            const auto* wp = static_cast<const uint8_t*>(w);
+            const int64_t* at = nullptr;
+            float* none = nullptr;
+            if (sgs == 16) mmq_xmx_swi<T, 16>(tok, wp, at, stride, n, xh, bounds, ids, total_rows, most, none, int64_t(0), int(w_rows), int(w_cols), stream, sw);
+            else mmq_xmx_swi<T, 8>(tok, wp, at, stride, n, xh, bounds, ids, total_rows, most, none, int64_t(0), int(w_rows), int(w_cols), stream, sw);
+        }
+    };
+    if (ggml_type == 12) go(std::integral_constant<int, 12>{});
+    else if (ggml_type == 13) go(std::integral_constant<int, 13>{});
+    else go(std::integral_constant<int, 14>{});
+}
+
+// The K formats mul_half() takes (Qwen4's experts' down: Q4_K, Q5_K, Q6_K), on mmq_xmx_r.  A change of bits (each sum
+// rounded to a half), so only with STRATA_SYCL_MOE_HALF=1.
+bool Mmq::half_fits(int ggml_type, int64_t w_rows, int64_t w_cols) {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SYCL_MOE_HALF");
+        return v && v[0] == '1';
+    }();
+    return on && xmx_on() && xmx_reg_on() && k_parts_on() && w_cols % 256 == 0 && xmx_sgs(w_rows) != 0 &&
+           (ggml_type == 12 || ggml_type == 13 || ggml_type == 14);
+}
+
+void Mmq::mul_half(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                   const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, void* dst_halves,
+                   int64_t ld_dst, void* stream) {
+    if (!half_fits(ggml_type, w_rows, w_cols)) throw std::runtime_error("Mmq::mul_half: not for this matrix");
+    if (n <= 0 || max_rows <= 0) return;
+    const auto* xh = reinterpret_cast<const sycl::half*>(static_cast<const uint8_t*>(xq) + xq_halves_at(total_rows, w_cols));
+    Swi sw;
+    sw.dh = static_cast<sycl::half*>(dst_halves);
+    const int sgs = xmx_sgs(w_rows), tok = xmx_tok(bounds ? max_rows : total_rows);
+    const int64_t most = bounds ? max_rows : total_rows;
+    auto go = [&](auto t) {
+        constexpr int T = decltype(t)::value;
+        const auto* wp = static_cast<const uint8_t*>(w);
+        const int64_t* at = nullptr;
+        float* none = nullptr;
+        if (sgs == 16) mmq_xmx_ho<T, 16>(tok, wp, at, stride, n, xh, bounds, ids, total_rows, most, none, ld_dst, int(w_rows), int(w_cols), stream, sw);
+        else if (sgs == 8) mmq_xmx_ho<T, 8>(tok, wp, at, stride, n, xh, bounds, ids, total_rows, most, none, ld_dst, int(w_rows), int(w_cols), stream, sw);
+        else mmq_xmx_ho<T, 4>(tok, wp, at, stride, n, xh, bounds, ids, total_rows, most, none, ld_dst, int(w_rows), int(w_cols), stream, sw);
+    };
+    if (ggml_type == 12) go(std::integral_constant<int, 12>{});
+    else if (ggml_type == 13) go(std::integral_constant<int, 13>{});
+    else go(std::integral_constant<int, 14>{});
 }
 
 void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n, const void* xq,
