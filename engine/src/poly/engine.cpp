@@ -8759,7 +8759,15 @@ int Engine::card_rows() const {
     const int bell_rr =
         (bell_multi_ && bells()) ? std::min(std::min(opt_.window, kCpuRows) * n_used_, kBellJobs) : 0;
 #endif
-    return std::max({kSumRows, (block_guess_ ? opt_.window : 1) * n_used_, step_rows * n_used_, bell_rr});
+#if defined(STRATA_GPU_SYCL)
+    // On SYCL every window's experts are routed on the card, as a token's alone (card_moe()).  A window of more than
+    // four tokens (the draft block's or lookup's, up to eight with snapshots spread) went the host's way, whose
+    // experts' sums had other bits than eval()'s, so guesses changed the answer's probabilities (Qwen3.6).
+    const int window_rows = opt_.window;
+#else
+    const int window_rows = block_guess_ ? opt_.window : 1;
+#endif
+    return std::max({kSumRows, window_rows * n_used_, step_rows * n_used_, bell_rr});
 }
 
 // The router's scores, and the copies of them and of the experts' input to the host.

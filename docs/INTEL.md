@@ -374,7 +374,8 @@ EOF
 python terminal/serve/server.py --engine strata --config q36.json --port 8080
 ```
 
-MTP (the model's own draft block) is on by default, as on the other GPUs.
+MTP (the model's own draft block) is on by default, as on the other GPUs. With MTP and lookup on, a greedy answer has
+the same tokens and the same probabilities as without them (UD-Q4_K_M, 256 tokens after a 4K and a 32K prompt).
 
 **Speed.** Arc B390 (Core Ultra X7 358H, 64 GB), Linux, 2026-12-01: `tools/bench/bench_vs_llama.py` with 3
 rounds and the prompts in `docs/bench-results/2026-10-06-llamacpp-0.6.0`, 256 tokens out at temperature 0 and 0.7, as in
@@ -398,20 +399,21 @@ The first answer token of a 32K prompt comes after about 34 s, against 84 to 96 
 
 **Accuracy.** The engine's logits (`poly_logits_dump`) against llama.cpp's on the CPU for the same tokens: a
 4,096- and a 32,768-token prompt, then 512 tokens of the same text fed in, 512 predictions each. The loss is the mean
-negative log-likelihood of those 512 tokens; lower is better.
+negative log-likelihood of those 512 tokens; lower is better. The difference is paired over the 512 tokens, with its
+standard error.
 
-| File | Prompt | Same top token as llama.cpp | Mean KL from llama.cpp | Loss on the 512 tokens, llama.cpp / this |
-| --- | --- | --- | --- | --- |
-| UD-Q2_K_XL | 4,096 | 490 of 512 | 0.0064 | 1.845 / 1.846 |
-| UD-Q2_K_XL | 32,768 | 496 of 512 | 0.0079 | 1.572 / 1.569 |
-| UD-Q3_K_M | 4,096 | 501 of 512 | 0.0026 | 1.817 / 1.817 |
-| UD-Q3_K_M | 32,768 | 496 of 512 | 0.0047 | 1.555 / 1.552 |
-| UD-Q4_K_M | 4,096 | 495 of 512 | 0.0032 | 1.815 / 1.823 |
-| UD-Q4_K_M | 32,768 | 493 of 512 | 0.0041 | 1.528 / 1.528 |
+| File | Prompt | Same top token as llama.cpp | Mean KL from llama.cpp | Loss on the 512 tokens, llama.cpp / this | Difference (SE, t) |
+| --- | --- | --- | --- | --- | --- |
+| UD-Q2_K_XL | 4,096 | 491 of 512 | 0.0068 | 1.8453 / 1.8456 | +0.0003 (0.0050, +0.07) |
+| UD-Q2_K_XL | 32,768 | 492 of 512 | 0.0093 | 1.5716 / 1.5679 | −0.0037 (0.0068, −0.54) |
+| UD-Q3_K_M | 4,096 | 502 of 512 | 0.0026 | 1.8174 / 1.8155 | −0.0019 (0.0034, −0.56) |
+| UD-Q3_K_M | 32,768 | 496 of 512 | 0.0046 | 1.5554 / 1.5533 | −0.0021 (0.0055, −0.39) |
+| UD-Q4_K_M | 4,096 | 496 of 512 | 0.0035 | 1.8152 / 1.8225 | +0.0073 (0.0043, +1.71) |
+| UD-Q4_K_M | 32,768 | 495 of 512 | 0.0043 | 1.5277 / 1.5360 | +0.0082 (0.0047, +1.76) |
 
 From 2,048 keys, a decode step's attention sums in a different order than below it. With `STRATA_SYCL_ATTN_DEC=0`
-(the earlier kernel) the same test gave the same top token in 2,975 of 3,072 predictions against 2,971, and a mean KL
-lower in 1 of the 6 rows.
+(the earlier kernel) the same test gave the same top token in 2,968 of 3,072 predictions against 2,972, and a mean KL
+lower in 4 of the 6 rows.
 
 **Stopping.** On SIGTERM, SIGINT or SIGHUP the engine stops putting work on the GPU, waits for what is queued, then 1 s
 more, then exits with status 128 plus the signal. Without that wait, a signal during an answer or within a second of

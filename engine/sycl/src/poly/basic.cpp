@@ -935,9 +935,10 @@ void attend_join(float* out, int n_head, int rows, const float* sinks, float* ml
 }
 
 template <int PER, bool PF = false>
-void attend_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, long long pos, int rows, float* out, int n_head,
-                   int kv_heads, float scale, int window, int ring, bool whole, const long long* at, Kvq8 kq8, Kvq8 vq8,
-                   const float* sinks, float* ml_out, int splits, float* part, void* stream) {
+void attend_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, long long pos, int first, int rows, int all,
+                   float* out, int n_head, int kv_heads, float scale, int window, int ring, bool whole, const long long* at,
+                   Kvq8 kq8, Kvq8 vq8, const float* sinks, float* ml_out, int splits, long long span, float* part,
+                   void* stream) {
     constexpr int DIM = PER * WARP;
     const size_t row_n = size_t(kv_heads) * DIM;
     const size_t krs = kq8.rs ? kq8.rs : row_n, vrs = vq8.rs ? vq8.rs : row_n;
@@ -949,12 +950,15 @@ void attend_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, long 
             const Cu c{it};
             const int hd = c.bx(), t = c.by(), run = c.bz(), g = hd / per;
             const int sg = c.tx() / WARP, lane = c.tx() % WARP;
-            const long long base = at ? *at : pos;
+            // rows first .. first + rows - 1 of a call of `all`; run `run` is the span-key block `run` past the one of
+            // the piece's first row's first key (attend_runs())
+            const long long base = (at ? *at : pos) + first;
             const long long p = base + t;
-            const long long hi = whole ? base + rows - 1 : p;
+            const long long hi = whole ? base - first + all - 1 : p;
             const long long lo = window > 0 && p >= window ? p - window + 1 : 0;
-            const long long span = (hi - lo + splits) / splits;   // ceil((hi - lo + 1) / splits)
-            const long long r0 = lo + run * span, r1 = sycl::min(hi, r0 + span - 1);
+            const long long lo0 = window > 0 && base >= window ? base - window + 1 : 0;
+            const long long b0 = (lo0 / span + run) * span;
+            const long long r0 = sycl::max(lo, b0), r1 = sycl::min(hi, b0 + span - 1);
             const float* qr = q + (size_t(t) * n_head + hd) * DIM;
             float qv[PER], acc[PER];
 #pragma unroll
@@ -974,27 +978,32 @@ void attend_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, long 
             sync_block(it);
             float mx = ninf;
             for (int k = 0; k < ATT_SG; ++k) mx = sycl::fmax(mx, lm[2 * k]);
-            const bool last = splits == 1;
-            if (last && sinks) mx = sycl::fmax(mx, sinks[hd]);
             float sum = 0.0f;
             for (int k = 0; k < ATT_SG; ++k)
                 if (lm[2 * k + 1] > 0.0f) sum += lm[2 * k + 1] * sycl::exp(lm[2 * k] - mx);
-            if (last && sinks) sum += sycl::exp(sinks[hd] - mx);
+            // the run's maximum, sum and values; with one run they are merged here as attend_join() merges runs (the
+            // same operations), so a row has the same bits whether its call had one run or more
+            const bool last = splits == 1;
+            float jm = mx;
+            if (last && sinks) jm = sycl::fmax(jm, sinks[hd]);
+            const float f = last && sum > 0.0f ? sycl::exp(mx - jm) : 1.0f;
+            float js = last ? (sum > 0.0f ? sum * f : 0.0f) : sum;
+            if (last && sinks) js += sycl::exp(sinks[hd] - jm);
             const size_t th = size_t(t) * n_head + hd;
             float* dst = last ? out + th * DIM : part + (th * splits + run) * (DIM + 2) + 2;
             for (int i = c.tx(); i < DIM; i += c.dx()) {
                 float v = 0.0f;
                 for (int k = 0; k < ATT_SG; ++k)
                     if (lm[2 * k + 1] > 0.0f) v += lacc[k * DIM + i] * sycl::exp(lm[2 * k] - mx);
-                dst[i] = last ? v / sum : v;
+                dst[i] = last ? (sum > 0.0f ? v * f : 0.0f) / js : v;
             }
             if (c.tx() == 0) {
                 if (!last) {
                     dst[-2] = mx;
                     dst[-1] = sum;
                 } else if (ml_out) {
-                    ml_out[2 * th] = mx;
-                    ml_out[2 * th + 1] = sum;
+                    ml_out[2 * th] = jm;
+                    ml_out[2 * th + 1] = js;
                 }
             }
         });
@@ -1034,8 +1043,9 @@ inline void warp_sum4(const sycl::sub_group& sg, float* v) {
 }
 
 template <int PER, int R>
-void attend_dec_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, long long pos, int rows, int n_head,
-                       int kv_heads, float scale, bool whole, const long long* at, int splits, float* part, void* stream) {
+void attend_dec_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, long long pos, int first, int rows, int all,
+                       int n_head, int kv_heads, float scale, bool whole, const long long* at, int splits, long long span,
+                       float* part, void* stream) {
     constexpr int DIM = PER * WARP, T = ATT_DEC_T, U = 4, C8 = DIM / 8;
     const size_t row_n = size_t(kv_heads) * DIM;
     const int per = n_head / kv_heads;
@@ -1046,9 +1056,9 @@ void attend_dec_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, l
             const int g = c.bx(), run = c.by();
             const int sg = c.tx() / WARP, lane = c.tx() % WARP, nt = c.dx();
             const int hd = g * per + sg;
-            const long long base = at ? *at : pos;
-            const long long hi = base + rows - 1;
-            const long long span = ((hi + splits) / splits + T - 1) / T * T;   // ceil((hi + 1) / splits), whole tiles
+            // rows first .. first + rows - 1 of a call of `all`; run `run` is keys run * span .. (run + 1) * span - 1
+            const long long base = (at ? *at : pos) + first;
+            const long long hi = whole ? base - first + all - 1 : base + rows - 1;
             const long long r0 = (long long) run * span, r1 = sycl::min(hi, r0 + span - 1);
             const float ninf = -std::numeric_limits<float>::infinity();
             float qv[R][PER], acc[R][PER], m[R], l[R];
@@ -1155,45 +1165,86 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     (void) part_floats;
     if (rows <= 0) return;
     if (n_head % kv_heads) throw std::invalid_argument("attend: heads in whole groups");
-    // the runs of keys: as many as `score` holds the partial results of (its contract: chunk * n_head floats a key
-    // the call attends, or score_floats), each of ATT_RUN_KEYS keys at least
+    // The runs of keys lie at fixed places: run r of a call is keys r * span .. (r + 1) * span - 1, the span
+    // ATT_RUN_KEYS (ATT_DEC_RUN for attend_dec_kernel), doubled only past ATT_MAX_RUNS (ATT_DEC_MAX_RUNS) runs.  A row
+    // then has the same bits alone, among a window's guesses or with a recording's room (keys beyond a row's last
+    // leave its runs empty, and attend_join() skips them), as CUDA's attn_split_kernel's SPLIT_KEYS blocks do.  Only a
+    // call whose keys cross a doubling (16K keys and on, 128K for attend_dec_kernel) parts from its rows alone.
+    // `score` holds the partial results (its contract: chunk * n_head floats a key the call attends, or
+    // score_floats); a call whose rows' runs do not fit at once goes in pieces of rows.
     const long long keys = at ? room : (long long) pos + rows;
     const size_t cap = score_floats ? score_floats : score ? size_t(std::max(chunk, 1)) * n_head * size_t(std::max(keys, 1LL)) : 0;
-    long long splits = std::min<long long>(ATT_MAX_RUNS, std::max<long long>(1, keys / ATT_RUN_KEYS));
-    splits = std::min<long long>(splits, (long long) (cap / (size_t(rows) * n_head * (dim + 2))));
-    const int sp = (int) std::max<long long>(1, splits);
     const long long p = (long long) pos;
-    if (attend_dec_on() && keys >= ATT_DEC_FROM && dim == 256 && !kq8.codes && !vq8.codes && window <= 0 && ring <= 0 && rows <= 4 &&
-        n_head / kv_heads >= 8 && n_head / kv_heads <= 32) {
-        long long ds = std::min<long long>(ATT_DEC_MAX_RUNS, std::max<long long>(1, keys / ATT_DEC_RUN));
-        ds = std::min<long long>(ds, (long long) (cap / (size_t(rows) * n_head * (dim + 2))));
-        if (ds >= 1) {
-            const int dsp = (int) ds;
-            switch (rows) {
-            case 1: attend_dec_kernel<8, 1>(q, kcache, vcache, p, rows, n_head, kv_heads, scale, whole, at, dsp, score, stream); break;
-            case 2: attend_dec_kernel<8, 2>(q, kcache, vcache, p, rows, n_head, kv_heads, scale, whole, at, dsp, score, stream); break;
-            default: attend_dec_kernel<8, 4>(q, kcache, vcache, p, rows, n_head, kv_heads, scale, whole, at, dsp, score, stream); break;
+    const auto span_of = [&](long long base, long long most) {
+        long long sp = base;
+        while ((keys + sp - 1) / sp > most) sp *= 2;
+        return sp;
+    };
+    // rows dec_from and on take attend_dec_kernel(): a row of ATT_DEC_FROM keys or more, as it would alone (with a
+    // recording, or a block that attends to the call's last row, by the call's keys)
+    int dec_from = rows;
+    if (attend_dec_on() && dim == 256 && !kq8.codes && !vq8.codes && window <= 0 && ring <= 0 && n_head / kv_heads >= 8 &&
+        n_head / kv_heads <= 32) {
+        if (at || whole) dec_from = keys >= ATT_DEC_FROM ? 0 : rows;
+        else dec_from = (int) std::clamp<long long>(ATT_DEC_FROM - 1 - p, 0, rows);   // row t has p + t + 1 keys
+    }
+    if (dec_from < rows) {
+        const long long span = span_of(ATT_DEC_RUN, ATT_DEC_MAX_RUNS);
+        const int dsp = (int) ((keys + span - 1) / span);
+        const int piece = (int) std::min<size_t>(4, cap / (size_t(n_head) * (dim + 2) * dsp));
+        if (piece >= 1) {
+            for (int first = dec_from, c = 0; first < rows; first += c) {
+                c = std::min(piece, rows - first);
+                const float* qp = q + size_t(first) * n_head * dim;
+                float* op = out + size_t(first) * n_head * dim;
+                float* mp = ml_out ? ml_out + 2 * size_t(first) * n_head : nullptr;
+                switch (c) {
+                case 1: attend_dec_kernel<8, 1>(qp, kcache, vcache, p, first, c, rows, n_head, kv_heads, scale, whole, at, dsp, span, score, stream); break;
+                case 2: attend_dec_kernel<8, 2>(qp, kcache, vcache, p, first, c, rows, n_head, kv_heads, scale, whole, at, dsp, span, score, stream); break;
+                default: attend_dec_kernel<8, 4>(qp, kcache, vcache, p, first, c, rows, n_head, kv_heads, scale, whole, at, dsp, span, score, stream); break;
+                }
+                attend_join<256>(op, n_head, c, sinks, mp, dsp, score, stream);
             }
-            attend_join<256>(out, n_head, rows, sinks, ml_out, dsp, score, stream);
-            return;
+            if (dec_from == 0) return;
+        } else {
+            dec_from = rows;
         }
     }
+    // rows 0 .. dec_from - 1: the runs from the block of the first row's first key to the last key's
+    long long span = span_of(ATT_RUN_KEYS, ATT_MAX_RUNS);
+    const auto runs_of = [&](long long sp) -> int {
+        if (window <= 0) return (int) ((keys + sp - 1) / sp);
+        // with a sliding window: a row's keys are at most window + the rows before it, past its first key's block
+        const long long lo0 = !at && p >= window ? p - window + 1 : 0;
+        const long long most = (keys + sp - 1) / sp - lo0 / sp;
+        return (int) std::max<long long>(1, std::min<long long>(most, (window + dec_from - 1 + sp - 1) / sp + 1));
+    };
+    int sp = runs_of(span);
+    // (a row whose runs do not fit even alone takes longer ones: rows that far into a buffer this small are not
+    // found by the engines' calls)
+    while (sp > 1 && cap < size_t(n_head) * (dim + 2) * sp) sp = runs_of(span *= 2);
+    const int piece = sp > 1 ? (int) std::min<size_t>(dec_from, cap / (size_t(n_head) * (dim + 2) * sp)) : dec_from;
     // an fp16 cache whose runs are long (more than ATT_RUN_KEYS keys: past 16K of them at ATT_MAX_RUNS runs) reads a
     // step's K and V rows together (attend_keys<..., true>): 21.0 -> 14.9 ms of a token's 10 layers at 32K on an Arc
-    // B390, the same bits.  Shorter runs keep the other loop, 3.1 ms against 3.3 at 4K.  With a recording, keys is
-    // room(): at most twice the keys there are.
+    // B390, the same bits.  Shorter runs keep the other loop, 3.1 ms against 3.3 at 4K.
 #ifndef ATT_PF
 #define ATT_PF 1
 #endif
-    const bool pf = ATT_PF && !kq8.codes && !vq8.codes && keys / sp > ATT_RUN_KEYS;
-    switch (dim) {
-    case 64: attend_kernel<2>(q, kcache, vcache, p, rows, out, n_head, kv_heads, scale, window, ring, whole, at, kq8, vq8, sinks, ml_out, sp, score, stream); break;
-    case 128: attend_kernel<4>(q, kcache, vcache, p, rows, out, n_head, kv_heads, scale, window, ring, whole, at, kq8, vq8, sinks, ml_out, sp, score, stream); break;
-    case 256:
-        if (pf) attend_kernel<8, true>(q, kcache, vcache, p, rows, out, n_head, kv_heads, scale, window, ring, whole, at, kq8, vq8, sinks, ml_out, sp, score, stream);
-        else attend_kernel<8>(q, kcache, vcache, p, rows, out, n_head, kv_heads, scale, window, ring, whole, at, kq8, vq8, sinks, ml_out, sp, score, stream); break;
-    case 512: attend_kernel<16>(q, kcache, vcache, p, rows, out, n_head, kv_heads, scale, window, ring, whole, at, kq8, vq8, sinks, ml_out, sp, score, stream); break;
-    default: throw std::invalid_argument("attend: SYCL takes heads of 64, 128, 256 or 512 values");
+    const bool pf = ATT_PF && !kq8.codes && !vq8.codes && span > ATT_RUN_KEYS;
+    for (int first = 0, c = 0; first < dec_from; first += c) {
+        c = std::min(piece, dec_from - first);
+        const float* qp = q + size_t(first) * n_head * dim;
+        float* op = out + size_t(first) * n_head * dim;
+        float* mp = ml_out ? ml_out + 2 * size_t(first) * n_head : nullptr;
+        switch (dim) {
+        case 64: attend_kernel<2>(qp, kcache, vcache, p, first, c, rows, op, n_head, kv_heads, scale, window, ring, whole, at, kq8, vq8, sinks, mp, sp, span, score, stream); break;
+        case 128: attend_kernel<4>(qp, kcache, vcache, p, first, c, rows, op, n_head, kv_heads, scale, window, ring, whole, at, kq8, vq8, sinks, mp, sp, span, score, stream); break;
+        case 256:
+            if (pf) attend_kernel<8, true>(qp, kcache, vcache, p, first, c, rows, op, n_head, kv_heads, scale, window, ring, whole, at, kq8, vq8, sinks, mp, sp, span, score, stream);
+            else attend_kernel<8>(qp, kcache, vcache, p, first, c, rows, op, n_head, kv_heads, scale, window, ring, whole, at, kq8, vq8, sinks, mp, sp, span, score, stream); break;
+        case 512: attend_kernel<16>(qp, kcache, vcache, p, first, c, rows, op, n_head, kv_heads, scale, window, ring, whole, at, kq8, vq8, sinks, mp, sp, span, score, stream); break;
+        default: throw std::invalid_argument("attend: SYCL takes heads of 64, 128, 256 or 512 values");
+        }
     }
 }
 
