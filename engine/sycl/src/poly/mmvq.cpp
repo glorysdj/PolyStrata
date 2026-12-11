@@ -1132,10 +1132,12 @@ struct ManyArgs {
     int n_out[kManyMost], type[kManyMost], wg0[kManyMost + 1], count;
 };
 template <int TYPE>
-inline void many_row(const ManyArgs& a, int k, int n_in, int r0) {
-    rows_dot<TYPE, 1>(a.w[k], a.x[k], a.y[k], n_in, a.n_out[k], 1, r0, size_t(n_in / 32), nullptr);
+inline void many_row(const ManyArgs& a, int k, int n_in, int cols, int r0) {
+    rows_dot<TYPE, 1>(a.w[k], a.x[k], a.y[k], n_in, a.n_out[k], cols, r0, size_t(n_in / 32), nullptr);
 }
-void many_launch(const int* types, bool one_type, const NativeMmvqMany& m, int n_in, void* stream) {
+// `cols` columns of each input (a verify window's rows, back to back), each column's sums the bits launch<T>() gives
+// it alone with that many columns (rows_dot: the same blocks, lanes and order whatever rows a sub-group takes)
+void many_launch(const int* types, bool one_type, const NativeMmvqMany& m, int n_in, void* stream, int cols = 1) {
     ManyArgs a{};
     a.count = m.count;
     for (int i = 0; i < m.count; ++i) {
@@ -1154,12 +1156,12 @@ void many_launch(const int* types, bool one_type, const NativeMmvqMany& m, int n
         const int r0 = (g - a.wg0[k]) * ROWS + int(it.get_local_id(1));
         if (r0 >= a.n_out[k]) return;
         switch (a.type[k]) {
-            case 8: many_row<8>(a, k, n_in, r0); break;
-            case 10: many_row<10>(a, k, n_in, r0); break;
-            case 11: many_row<11>(a, k, n_in, r0); break;
-            case 12: many_row<12>(a, k, n_in, r0); break;
-            case 13: many_row<13>(a, k, n_in, r0); break;
-            default: many_row<14>(a, k, n_in, r0); break;
+            case 8: many_row<8>(a, k, n_in, cols, r0); break;
+            case 10: many_row<10>(a, k, n_in, cols, r0); break;
+            case 11: many_row<11>(a, k, n_in, cols, r0); break;
+            case 12: many_row<12>(a, k, n_in, cols, r0); break;
+            case 13: many_row<13>(a, k, n_in, cols, r0); break;
+            default: many_row<14>(a, k, n_in, cols, r0); break;
         }
     });
 }
@@ -1180,8 +1182,30 @@ bool native_mmvq_mixed(const int* types, const NativeMmvqMany& m, int n_in, void
     many_launch(types, false, m, n_in, stream);
     return true;
 }
-bool native_mmvq_pair(int, const void*, const void*, const void*, float*, float*, int, int, int, void*, int) {
-    return false;
+// The same launch with 2 to 8 columns (a verify window's rows): each weight block is read once for all of them, and
+// each output is the bits of the matrix's own launch<T>() with that many columns.
+bool native_mmvq_mixed_rows_fits(const int* types, const NativeMmvqMany& m, int n_in, int ncols) {
+    return ncols >= 2 && ncols <= MAX_COLS && many_fit(types, false, m, n_in);
+}
+bool native_mmvq_mixed_rows(const int* types, const NativeMmvqMany& m, int n_in, int ncols, void* stream) {
+    if (!native_mmvq_mixed_rows_fits(types, m, n_in, ncols)) return false;
+    many_launch(types, false, m, n_in, stream, ncols);
+    return true;
+}
+bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2, int n_in,
+                      int n_out, int ncols, void* stream, int n_out2) {
+    NativeMmvqMany m{};
+    m.count = 2;
+    m.w[0] = w1;
+    m.w[1] = w2;
+    m.x_q8_1[0] = m.x_q8_1[1] = x_q8_1;
+    m.y[0] = y1;
+    m.y[1] = y2;
+    m.n_out[0] = n_out;
+    m.n_out[1] = n_out2 > 0 ? n_out2 : n_out;
+    if (ncols < 2 || ncols > MAX_COLS || !many_fit(&ggml_type, true, m, n_in)) return false;
+    many_launch(&ggml_type, true, m, n_in, stream, ncols);
+    return true;
 }
 
 }  // namespace strata::kernels

@@ -23,8 +23,6 @@
     std::_Exit(3);   // not abort(): no core and no crash handler for a kernel that is simply not written yet
 }
 
-auto strata::kernels::native_mmvq_mixed_rows(int const*, strata::kernels::NativeMmvqMany const&, int, int, void*) -> bool { strata_poly_sycl_unported("kernels::native_mmvq_mixed_rows"); }
-auto strata::kernels::native_mmvq_mixed_rows_fits(int const*, strata::kernels::NativeMmvqMany const&, int, int) -> bool { return false; }
 auto strata::poly::attend_int8(float const*, strata::poly::KvInt8, strata::poly::KvInt8, strata::poly::KvInt8, long, int, float*, int, float*, int, int, int, float, void*, int, int, bool, long long const*, int) -> void { strata_poly_sycl_unported("poly::attend_int8"); }
 auto strata::poly::attend_int8_mixed(float const*, strata::poly::KvInt8, strata::poly::KvInt8, unsigned short const*, long, int, float*, int, float*, int, int, int, float, void*, int, int, bool, long long const*, int) -> void { strata_poly_sycl_unported("poly::attend_int8_mixed"); }
 auto strata::poly::attend_seqs(strata::poly::AttnSeqs const&, int, int, int, float, void*) -> void { strata_poly_sycl_unported("poly::attend_seqs"); }

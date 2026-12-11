@@ -3642,11 +3642,10 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     const std::string name = arch ? arch->s : std::string();
     Options o = given;
 #if defined(STRATA_GPU_SYCL)
-    // Qwen4 on SYCL answers without guesses from its draft block (MTP) or a DFlash2 drafter for now: neither has been
-    // measured there yet.  The block is not loaded; guesses from repeats (--lookup) stay.
-    if (name == "qwen4exp" && o.draft && (o.window != 1 || !o.draft_model.empty())) {
-        std::fprintf(stderr, "strata-poly: Qwen4 on SYCL: no draft block (MTP) or DFlash2 drafter yet, as --no-draft\n");
-        o.draft = false;
+    // Qwen4 on SYCL has no DFlash2 drafter yet (its kernels are not ported): a --draft-model is dropped and the draft
+    // block (MTP) guesses instead.
+    if (name == "qwen4exp" && !o.draft_model.empty()) {
+        std::fprintf(stderr, "strata-poly: Qwen4 on SYCL: no DFlash2 drafter yet, the draft block (MTP) guesses\n");
         o.draft_model.clear();
     }
     // Qwen4 on SYCL writes one answer at a time: the kernels of several sequences in one step have no SYCL code yet.

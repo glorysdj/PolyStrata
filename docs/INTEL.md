@@ -451,9 +451,10 @@ reference](#switch-reference).
 ## Qwen4-35B-A3B on `strata-poly` (experimental)
 
 `strata-poly` runs Qwen4-35B-A3B on SYCL too. It was checked only in Unsloth's UD-Q4_K_XL (both files of the split
-GGUF) and only on an Arc B390 (Panther Lake, 64 GB). It answers without guesses: the model's draft block (MTP) and a
-DFlash2 drafter are off on SYCL for now, and `--draft-model` is ignored there. Guesses from earlier repeats
-(`--lookup`) work as on the other GPUs. It writes one answer at a time: `--batch` is refused on SYCL. Build it as [above](#qwen36-35b-a3b-on-strata-poly-experimental). The
+GGUF) and only on an Arc B390 (Panther Lake, 64 GB). The model's draft block (MTP) guesses ahead by default, as on
+the other GPUs; `--no-draft` turns it off. A DFlash2 drafter has no SYCL code yet: `--draft-model` is ignored there,
+and the draft block guesses instead. Guesses from earlier repeats (`--lookup`) work as on the other GPUs. It writes
+one answer at a time: `--batch` is refused on SYCL. Build it as [above](#qwen36-35b-a3b-on-strata-poly-experimental). The
 server takes the first file of the model:
 
 ```sh
@@ -471,17 +472,25 @@ tokens/s mapped and at 1,120 to 1,175 read directly, with the same logits. `--pl
 it.
 
 **Speed.** Arc B390 (Core Ultra X7 358H, 64 GB), Linux, 2026-12-11: `tools/bench/bench_vs_llama.py` with 3 rounds of
-the 4K and 32K cells, 256 tokens out at temperature 0 and 0.7, `--no-draft --lookup 0`. Medians of 12 answers at 4K
-and 6 at 32K, with the lowest and highest:
+the 4K and 32K cells, 256 tokens out at temperature 0 and 0.7, `--lookup 0`, with the draft block
+(the default) and with `--no-draft`. Medians of 12 answers at 4K and 6 at 32K, with the lowest and highest:
 
 | Setting | Prompt | Prompt tokens/s | First token | Answer tokens/s |
 | --- | --- | --- | --- | --- |
-| Default | 4K | 1,012 (1,007 to 1,015) | 4.02 s | 28.0 (27.8 to 28.3) |
-| Default | 32K | 814 (798 to 826) | 39.4 s | 27.4 (27.3 to 27.4) |
-| `STRATA_SYCL_Q4_GDN_CHUNK=1 STRATA_SYCL_Q4_PATTN=1` | 4K | 1,233 (1,226 to 1,242) | 3.30 s | 28.0 (27.8 to 28.2) |
-| `STRATA_SYCL_Q4_GDN_CHUNK=1 STRATA_SYCL_Q4_PATTN=1` | 32K | 1,017 (931 to 1,039) | 31.5 s | 27.4 (26.2 to 27.5) |
+| Default | 4K | 1,005 (985 to 1,011) | 4.05 s | 37.0 (35.2 to 41.6) |
+| Default | 32K | 804 (785 to 822) | 39.9 s | 36.5 (35.2 to 39.7) |
+| `--no-draft` | 4K | 1,012 (1,007 to 1,015) | 4.02 s | 28.0 (27.8 to 28.3) |
+| `--no-draft` | 32K | 814 (798 to 826) | 39.4 s | 27.4 (27.3 to 27.4) |
+| `--no-draft STRATA_SYCL_Q4_GDN_CHUNK=1 STRATA_SYCL_Q4_PATTN=1` | 4K | 1,233 (1,226 to 1,242) | 3.30 s | 28.0 (27.8 to 28.2) |
+| `--no-draft STRATA_SYCL_Q4_GDN_CHUNK=1 STRATA_SYCL_Q4_PATTN=1` | 32K | 1,017 (931 to 1,039) | 31.5 s | 27.4 (26.2 to 27.5) |
 | llama.cpp b12887, SYCL FP16, same day, 1 round | 4K | 654 | 6.22 s | 25.6 |
 | llama.cpp b12887, SYCL FP16, same day, 1 round | 32K | 528 | 60.7 s | 21.3 |
+| llama.cpp, its MTP (`--spec-type draft-mtp --spec-draft-n-max 3`), 1 round | 4K | 586 | 6.94 s | 26.4 |
+| llama.cpp, its MTP, 1 round | 32K | 470 | 68.3 s | 21.7 |
+
+At temperature 0 the answers were the same tokens with and without the draft block, and so were the top 5
+probabilities of every token (256 tokens out of a 4K prompt in UD-Q4_K_XL, UD-IQ4_XS and UD-Q2_K_XL, and of a 32K
+prompt in UD-Q4_K_XL).
 
 **Accuracy.** The engine's logits (`poly_logits_dump`) against llama.cpp's on the CPU for the same tokens: a
 4,096- or 32,768-token prompt, then 512 tokens of the same text fed in, 512 predictions. The loss is the mean negative
@@ -515,7 +524,7 @@ the bits.
 | `STRATA_SYCL_Q4_PATTN` | Off | `=1`: a prompt's QSA attention on FP16 XMX products |
 | `STRATA_SYCL_MOE_HALF` | Off | `=1`: the experts' down products write halves |
 
-**Not run.** MTP and DFlash2 on SYCL, the speed of the other Qwen4 files, other Intel GPUs, Windows, and oneAPI 2026.1.
+**Not run.** DFlash2 on SYCL, the speed of the other Qwen4 files, other Intel GPUs, Windows, and oneAPI 2026.1.
 
 ## Inkling 2 Mini on `strata-poly` (experimental)
 
