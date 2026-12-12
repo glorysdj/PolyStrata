@@ -316,8 +316,11 @@ void likeliest(const float* logits, int n, Likeliest* out, void* stream) { likel
 
 // ---- the gated delta net (Qwen3.6's recurrent layers)
 
+// The snapshots stay F32 on SYCL (snap_fmt kSnapF32): the models this port runs keep them so (supports_snap16()).
 void conv4_silu(const float* x, float* state, const float* w, float* out, int channels, int rows, void* stream,
-                float* snap, size_t stride, unsigned snaps) {
+                void* snap_v, size_t stride, unsigned snaps, int snap_fmt, uint32_t*) {
+    if (snap_v && snap_fmt != kSnapF32) throw std::invalid_argument("conv4_silu: F32 snapshots only on SYCL");
+    float* snap = static_cast<float*>(snap_v);
     if (rows <= 0) return;
     q(stream).parallel_for(sycl::range<1>(size_t(channels)), [=](sycl::id<1> id) {
         const int c = (int) id[0];
@@ -655,8 +658,10 @@ inline bool gdn_chunk_on() {
 
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
               const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
-              float* snap, size_t stride, unsigned snaps) {
+              void* snap_v, size_t stride, unsigned snaps, int snap_fmt, uint32_t*) {
     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step: a head of 32 to 256 values, in 32s");
+    if (snap_v && snap_fmt != kSnapF32) throw std::invalid_argument("gdn_step: F32 snapshots only on SYCL");
+    float* snap = static_cast<float*>(snap_v);
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
     const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);
     // the heads' q and k, normed in place: a work-group a token and key head
